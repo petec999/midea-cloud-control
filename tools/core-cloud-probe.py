@@ -51,6 +51,11 @@ COMPARISON_VARIANTS = {
     "group4_nodered": "group4",
     "capabilities_nodered": "capabilities",
 }
+DIAGNOSTIC_VARIANTS = {
+    "group0_compact": "group0", "group3_compact": "group3",
+    "humidity_b1": "humidity", "louver_vertical_b1": "louver_vertical",
+}
+COMPARISON_VARIANTS.update(DIAGNOSTIC_VARIANTS)
 LAN_VARIANTS = {
     "lan_discovery": "discovery", "lan_state": "state", "lan_group1": "group1",
     "lan_group1_compact": "group1", "lan_group4_lua": "group4", "lan_group4_compact": "group4",
@@ -193,6 +198,14 @@ def safe_discovery_summary(discovered):
     mismatch = data.get("advertised_ip_mismatch")
     if type(mismatch) is bool:
         result["advertised_ip_mismatch"] = mismatch
+    conflict = data.get("model_metadata_conflict")
+    model_code, subtype = data.get("protocol_model_code"), data.get("protocol_subtype")
+    result["model_metadata_conflict"] = conflict if type(conflict) is bool else None
+    result["protocol_model_code"] = (
+        model_code if conflict is False and type(model_code) is str and len(model_code) == 8
+        and model_code.isascii() and model_code.isalnum() else None)
+    result["protocol_subtype"] = (
+        subtype if conflict is False and type(subtype) is int and 0 <= subtype <= 65535 else None)
     return result
 
 
@@ -239,6 +252,8 @@ def finish_report(report):
                             status.startswith("skipped") or status == "not_run"
                             else "no_decoded_reply"),
         }
+        if middle.get("observation") in ("received", "missing", "device_status", "invalid_value"):
+            report["optional_probe"]["observation"] = middle["observation"]
         report["comparison_observation"] = report["optional_probe"]["observation"]
         report["middle_status"] = status
         # A successful pair of controls and a successful optional read are
@@ -298,6 +313,27 @@ async def read_metadata_once(client, identifier, command, expected, declarations
     return result
 
 
+async def read_diagnostic_once(client, identifier, command, expected, decode_values,
+                               helpers, stage):
+    """Keep a valid reply distinct from a missing/invalid physical value."""
+    started_at = now()
+    try:
+        response = await asyncio.wait_for(client.send_read(identifier, command), REQUEST_SECONDS)
+        if type(response) is not expected or response.query_variant != command.variant:
+            result = {"status": "no_reply" if response is None else "unexpected_response", "values": {}}
+        else:
+            details = decode_values(response)
+            status = {"received": "ok", "missing": "no_decoded_values",
+                      "device_status": "device_status", "invalid_value": "invalid_value"}[details["observation"]]
+            result = dict(details, status=status, response_id=int(response.id),
+                          payload_length=len(response.payload))
+    except Exception as exc:
+        result = helpers.safe_error(exc, stage)
+    result.update(started_at=started_at, finished_at=now(),
+                  measurement_validation="not_performed", units_verified=False)
+    return result
+
+
 async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
               discoverer=None, lan_client_factory=None):
     if mode not in MODES:
@@ -338,6 +374,8 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
     raw_measurements = None
     declaration_reader = None
     metadata_response_type = None
+    diagnostic_response_type = None
+    diagnostic_reader = None
     try:
         descriptor = acquire_lock(config_dir)
         stage = "dependencies"
@@ -377,6 +415,11 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
                 middle["units"] = "unverified"
             if middle["query"] == "discovery":
                 middle["data_kind"] = "discovery"
+            if mode in DIAGNOSTIC_VARIANTS:
+                from cloud_new_transport import DiagnosticReadResponse, diagnostic_read_values
+                diagnostic_response_type = DiagnosticReadResponse
+                diagnostic_reader = diagnostic_read_values
+                middle.update(measurement_validation="not_performed", units_verified=False)
             if middle["query"] in ("appliance_info", "capabilities"):
                 from cloud_new_transport import (
                     ApplianceInfoResponse, CapabilitiesDeclarationResponse, capability_declarations,
@@ -488,6 +531,9 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
                 elif query in ("appliance_info", "capabilities"):
                     result = await read_metadata_once(
                         capture, identifier, command, metadata_response_type, declaration_reader, helpers, step, query)
+                elif step in DIAGNOSTIC_VARIANTS:
+                    result = await read_diagnostic_once(
+                        capture, identifier, command, diagnostic_response_type, diagnostic_reader, helpers, step)
                 else:
                     result = await helpers.read_once(
                         capture, identifier, command,
@@ -503,7 +549,8 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
                         # or AC request. Do not count it as a failed C0 reply.
                         report["results"][index]["attempted"] = False
                         report["device_reads_attempted"] -= 1
-                if result["status"] == "ok":
+                if result["status"] == "ok" or result.get("observation") in (
+                        "missing", "device_status", "invalid_value"):
                     metadata = response_metadata(capture.response)
                     if metadata:
                         result["response_metadata"] = metadata

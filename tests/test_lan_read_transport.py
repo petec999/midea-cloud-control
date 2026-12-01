@@ -71,6 +71,18 @@ def discovery_frame(*, version=2, identifier=IDENTIFIER, host=HOST,
     return packet
 
 
+def model_discovery_payload(model_code=b"00000Q1A", subtype=0, name=b"net_ac_test"):
+    payload = bytearray(59 + len(name))
+    payload[:4] = ipaddress.IPv4Address(HOST).packed[::-1]
+    payload[4:8] = (6444).to_bytes(4, "little")
+    payload[8:40] = PRIVATE_SERIAL
+    payload[17:25] = model_code
+    payload[40] = len(name)
+    payload[41:41 + len(name)] = name
+    payload[57 + len(name):59 + len(name)] = subtype.to_bytes(2, "little")
+    return bytes(payload)
+
+
 def aa_frame(payload, *, message_type=3, protocol_version=0, body_crc=True):
     body = payload + (bytes([crc8.calculate(payload)]) if body_crc else b"")
     raw = bytes([0xAA, 10 + len(body), 0xAC, 0, 0, 0, 0, 0,
@@ -141,12 +153,14 @@ class DiscoveryParsingTests(unittest.TestCase):
         for version in (2, 3):
             with self.subTest(version=version):
                 result = lan._parse_discovery(discovery_frame(version=version), HOST, IDENTIFIER)
-                self.assertEqual(result, (HOST, 6444, version, False))
+                self.assertEqual(result, (HOST, 6444, version, False, None, None))
                 found = proven_appliance(version)
                 self.assertEqual(found.safe_summary(), {
                     "status": "discovered", "lan_version": version, "device_type": 0xAC,
                     "udp_datagrams_sent": 2, "matching_responses": 1,
                     "advertised_ip_mismatch": False,
+                    "protocol_model_code": None, "protocol_subtype": None,
+                    "model_metadata_conflict": False,
                 })
                 for rendered in (repr(found), json.dumps(found.safe_summary())):
                     for private in (HOST, IDENTIFIER, PRIVATE_SERIAL.decode(), "net_ac_test"):
@@ -193,9 +207,9 @@ class DiscoveryParsingTests(unittest.TestCase):
         # Upstream trusts the verified sender, not a possibly stale advertised
         # address; it also uses only the documented low two TCP-port bytes.
         self.assertEqual(lan._parse_discovery(discovery_frame(host="192.168.3.9"), HOST, IDENTIFIER),
-                         (HOST, 6444, 2, True))
+                         (HOST, 6444, 2, True, None, None))
         self.assertEqual(lan._parse_discovery(discovery_frame(port=0xFF00192C), HOST, IDENTIFIER),
-                         (HOST, 6444, 2, False))
+                         (HOST, 6444, 2, False, None, None))
         payload = bytearray(42)
         payload[:4] = ipaddress.IPv4Address(HOST).packed[::-1]
         payload[4:8] = (6444).to_bytes(4, "little")
@@ -213,6 +227,58 @@ class DiscoveryParsingTests(unittest.TestCase):
         protocol.datagram_received(discovery_frame(host=other), (other, 6445))
         self.assertTrue(protocol.ambiguous)
         self.assertEqual(protocol.matching_responses, 3)
+
+    def test_model_code_and_subtype_are_separate_from_private_identity(self):
+        for version in (2, 3):
+            for subtype in (0, 0x1234, 65535):
+                with self.subTest(version=version, subtype=subtype):
+                    frame = discovery_frame(version=version, payload_override=model_discovery_payload(subtype=subtype))
+                    result = lan._parse_discovery(frame, HOST, IDENTIFIER)
+                    self.assertEqual(result, (HOST, 6444, version, False, '00000Q1A', subtype))
+                    protocol = lan._DiscoveryProtocol(IDENTIFIER)
+                    protocol.datagram_received(frame, (HOST, 6445))
+                    found = lan.DiscoveredAppliance(HOST, 6444, IDENTIFIER, version, 1, 2,
+                        lan._DISCOVERY_PROOF, False, protocol.protocol_model_code,
+                        protocol.protocol_subtype, protocol.model_metadata_conflict)
+                    summary = found.safe_summary()
+                    self.assertEqual(summary['protocol_model_code'], '00000Q1A')
+                    self.assertEqual(summary['protocol_subtype'], subtype)
+                    for rendered in (repr(found), json.dumps(summary)):
+                        for private in (HOST, IDENTIFIER, PRIVATE_SERIAL.decode(), 'net_ac_test'):
+                            self.assertNotIn(private, rendered)
+
+    def test_subtype_needs_two_bytes_and_invalid_model_bytes_stay_unknown(self):
+        name = b'net_ac_test'
+        payload = model_discovery_payload(subtype=0x1234, name=name)
+        for length in (57 + len(name), 58 + len(name), 59 + len(name)):
+            with self.subTest(length=length):
+                result = lan._parse_discovery(discovery_frame(payload_override=payload[:length]), HOST, IDENTIFIER)
+                self.assertEqual(result[4], '00000Q1A')
+                self.assertEqual(result[5], 0x1234 if length == 59 + len(name) else None)
+        for model_code in (b'\x00' * 8, b'\xff' * 8, b'000 Q1A ', b'00000Q1\n', b'0123-567'):
+            with self.subTest(model_code=model_code):
+                result = lan._parse_discovery(discovery_frame(payload_override=model_discovery_payload(model_code)), HOST, IDENTIFIER)
+                self.assertIsNone(result[4])
+                self.assertEqual(result[5], 0)
+
+    def test_conflicting_model_metadata_cannot_unlock_a_model_specific_decoder(self):
+        for code, subtype in ((b'00000Q1B', 0), (b'00000Q1A', 1)):
+            with self.subTest(code=code, subtype=subtype):
+                protocol = lan._DiscoveryProtocol(IDENTIFIER)
+                first = discovery_frame(payload_override=model_discovery_payload())
+                conflict = discovery_frame(payload_override=model_discovery_payload(code, subtype))
+                for frame in (first, conflict, first):
+                    protocol.datagram_received(frame, (HOST, 6445))
+                self.assertFalse(protocol.ambiguous)  # The endpoint still agrees.
+                self.assertTrue(protocol.model_metadata_conflict)
+                self.assertIsNone(protocol.protocol_model_code)
+                self.assertIsNone(protocol.protocol_subtype)
+        protocol = lan._DiscoveryProtocol(IDENTIFIER)
+        for frame in (discovery_frame(), discovery_frame(payload_override=model_discovery_payload()), discovery_frame()):
+            protocol.datagram_received(frame, (HOST, 6445))
+        self.assertFalse(protocol.model_metadata_conflict)
+        self.assertEqual(protocol.protocol_model_code, '00000Q1A')
+        self.assertEqual(protocol.protocol_subtype, 0)
 
 
 class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -254,9 +320,15 @@ class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
         return found
 
     async def test_discovery_sends_exactly_two_packets_and_closes(self):
-        found = await self.fake_discover([(discovery_frame(), HOST)])
-        self.assertEqual(found.version, 2)
-        self.assertEqual(found.safe_summary()["udp_datagrams_sent"], 2)
+        for version in (2, 3):
+            with self.subTest(version=version):
+                found = await self.fake_discover([(discovery_frame(
+                    version=version, payload_override=model_discovery_payload()), HOST)])
+                self.assertEqual(found.version, version)
+                self.assertEqual(found.safe_summary()["udp_datagrams_sent"], 2)
+                self.assertEqual(found.safe_summary()["protocol_model_code"], '00000Q1A')
+                self.assertEqual(found.safe_summary()["protocol_subtype"], 0)
+                self.assertIs(found.safe_summary()["model_metadata_conflict"], False)
 
     async def test_discovery_failure_categories_and_cancellation_cleanup(self):
         other = "192.168.3.9"

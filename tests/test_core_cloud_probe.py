@@ -58,6 +58,21 @@ def metadata_response(query, protocol_version=0, energy_enum=1):
     return transport._decode_response(frame)
 
 
+def diagnostic_response(variant, body=None, protocol_version=2):
+    if body is None:
+        if variant == 'group0_compact':
+            body = bytes.fromhex('c12101400001020304000506070800090a0b0c')
+        elif variant == 'group3_compact':
+            body = bytes.fromhex('c12101030000000000086a')
+        else:
+            tag = 0x15 if variant == 'humidity_b1' else 0x09
+            body = bytes([0xB1, 1, tag, 0, 0, 1, 44 if tag == 0x15 else 3, 1])
+    frame = bytes([0xAA, 11 + len(body), 0xAC, 0, 0, 0, 0, 0, protocol_version, 3])
+    frame += body + bytes([crc8.calculate(body)])
+    frame += bytes([(-sum(frame[1:])) & 255])
+    return transport._decode_response(frame, expected_variant=variant)
+
+
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -96,6 +111,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             'status': 'discovered', 'lan_version': version, 'device_type': 0xAC,
             'udp_datagrams_sent': 2, 'matching_responses': 1,
             'advertised_ip_mismatch': True,
+            'protocol_model_code': '00000Q1A', 'protocol_subtype': 0,
+            'model_metadata_conflict': False,
             'host': 'private-host', 'token': 'private-token',
         })
         discovery = AsyncMock(return_value=found)
@@ -189,9 +206,39 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['request_counts']['cloud_ac_queries'], 2)
         self.assertEqual(report['request_counts']['lan_ac_queries'], 0)
         self.assertEqual(report['state_reads']['planned'], 2)
+        self.assertEqual(report['lan_discovery']['protocol_model_code'], '00000Q1A')
+        self.assertEqual(report['lan_discovery']['protocol_subtype'], 0)
+        self.assertIs(report['lan_discovery']['model_metadata_conflict'], False)
         factory.assert_not_called()
         self.client.get_lan_credentials.assert_not_awaited()
         lan.send_read.assert_not_awaited()
+
+    def test_discovery_model_metadata_rechecks_types_and_conflicts(self):
+        cases = [
+            ('00000Q1A', 0, False, '00000Q1A', 0),
+            ('00000Q1A', 65535, False, '00000Q1A', 65535),
+            ('00000Q1A', True, False, '00000Q1A', None),
+            ('00000Q1A', -1, False, '00000Q1A', None),
+            ('00000Q1A', 65536, False, '00000Q1A', None),
+            ('00000Q1A', 0, True, None, None),
+            ('00000Q1A', 0, 0, None, None),
+            ('00000Q1A', 0, None, None, None),
+            ('00000Q1A-private-serial', 0, False, None, 0),
+            ('00000Q1\n', 0, False, None, 0),
+            ('00000Q1ą', 0, False, None, 0),
+        ]
+        for code, subtype, conflict, expected_code, expected_subtype in cases:
+            with self.subTest(code=code, subtype=subtype, conflict=conflict):
+                found = SimpleNamespace(safe_summary=lambda: {
+                    'protocol_model_code': code, 'protocol_subtype': subtype,
+                    'model_metadata_conflict': conflict, 'serial': 'private-serial',
+                    'mac': 'private-mac', 'token': 'private-token',
+                })
+                result = worker.safe_discovery_summary(found)
+                self.assertEqual(result['protocol_model_code'], expected_code)
+                self.assertEqual(result['protocol_subtype'], expected_subtype)
+                for private in ('private-serial', 'private-mac', 'private-token'):
+                    self.assertNotIn(private, json.dumps(result))
 
     async def test_discovery_failure_stops_without_queries_or_claiming_unsupported(self):
         discovery, factory, lan, _ = self.lan_fixture()
@@ -383,6 +430,84 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 })
                 self.assertNotIn('W', json.dumps(result))
                 self.assertNotIn('kWh', json.dumps(result))
+
+    async def test_new_diagnostic_variants_have_exact_middle_and_unverified_values(self):
+        for variant in ('group0_compact', 'group3_compact', 'humidity_b1', 'louver_vertical_b1'):
+            with self.subTest(variant=variant):
+                self.client.send_read.reset_mock()
+                middle = diagnostic_response(variant)
+                self.client.send_read.side_effect = [response(), middle, response()]
+                report, sleep = await self.execute(variant)
+                commands = [call.args[1] for call in self.client.send_read.await_args_list]
+                self.assertEqual([type(command) for command in commands],
+                                 [ac.GetStateCommand, KnownReadCommand, ac.GetStateCommand])
+                self.assertEqual(commands[1].variant, variant)
+                self.assertEqual(report['requested_sequence'], ['state_before', variant, 'state_after'])
+                self.assertEqual(report['state_reads'], {'planned': 2, 'attempted': 2, 'successful': 2})
+                self.assertEqual(report['transport_controls']['status'], 'controls_passed')
+                self.assertEqual(report['device_reads_attempted'], 3)
+                self.assertEqual(report['middle_status'], 'ok')
+                self.assertEqual(report['comparison_observation'], 'received')
+                result = report['results'][1]
+                self.assertTrue(result['values'])
+                self.assertEqual(result['measurement_validation'], 'not_performed')
+                self.assertIs(result['units_verified'], False)
+                self.assertEqual(result['payload_length'], len(middle.payload))
+                self.assertEqual(result['response_metadata']['protocol_version'], 2)
+                if variant == 'group0_compact':
+                    self.assertIs(result['counter_semantics_verified'], False)
+                    self.assertNotIn('compressor', json.dumps(result))
+                    self.assertEqual(result['values']['total_operating_days_raw'], 5)
+                elif variant == 'group3_compact':
+                    self.assertEqual(result['values'], {
+                        'outdoor_fan_speed_raw': 106, 'outdoor_fan_speed_source_rpm': 848})
+                    self.assertEqual(result['rpm_interpretation'], 'source_derived_unverified_actual_vs_target')
+                elif variant == 'humidity_b1':
+                    self.assertEqual(result['values'], {'indoor_humidity_percent': 44})
+                else:
+                    self.assertEqual(result['values'], {'louver_vertical_raw': 3})
+                    self.assertNotIn('degrees', json.dumps(result))
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
+
+    async def test_b1_missing_invalid_and_device_status_keep_reply_evidence_without_ok(self):
+        cases = [
+            ('b10001', 'no_decoded_values', 'missing', {}),
+            ('b1011500000001', 'no_decoded_values', 'missing', {}),
+            ('b101150000010001', 'no_decoded_values', 'missing', {}),
+            ('b10115000001ff01', 'no_decoded_values', 'missing', {}),
+            ('b1011500100001', 'device_status', 'device_status', {}),
+            ('b101150000016501', 'invalid_value', 'invalid_value', {'indoor_humidity_raw': 101}),
+        ]
+        for body, status, observation, values in cases:
+            with self.subTest(body=body):
+                self.client.send_read.reset_mock()
+                self.client.send_read.side_effect = [response(), diagnostic_response('humidity_b1', bytes.fromhex(body)), response()]
+                report, _ = await self.execute('humidity_b1')
+                self.assertEqual(report['status'], 'completed')
+                self.assertEqual(report['middle_status'], status)
+                self.assertEqual(report['comparison_observation'], observation)
+                self.assertEqual(report['results'][1]['values'], values)
+                self.assertNotIn('indoor_humidity_percent', report['results'][1]['values'])
+                self.assertEqual(report['results'][1]['response_metadata']['protocol_version'], 2)
+                self.assertEqual(self.client.send_read.await_count, 3)
+                if status == 'device_status':
+                    self.assertEqual(report['results'][1]['device_status_code'], 0x10)
+
+    async def test_diagnostic_reader_rejects_another_typed_variant_and_stops_on_auth_failure(self):
+        self.client.send_read.side_effect = [response(), diagnostic_response('group3_compact'), response()]
+        report, _ = await self.execute('humidity_b1')
+        self.assertEqual(report['middle_status'], 'unexpected_response')
+        self.assertEqual(report['results'][1]['values'], {})
+        self.assertNotIn('response_metadata', report['results'][1])
+        self.client.send_read.reset_mock()
+        self.client.login.reset_mock()
+        self.client.send_read.side_effect = [response(), NewCloudError(
+            'cloud_error', stage='request', cloud_error_code=3106)]
+        report, _ = await self.execute('humidity_b1')
+        self.assertEqual(report['stop_reason'], 'authentication_or_account_limit')
+        self.assertEqual(report['results'][2]['status'], 'skipped_auth_failure')
+        self.assertEqual(self.client.send_read.await_count, 2)
+        self.client.login.assert_awaited_once()
 
     async def test_middle_lua_failure_remains_separate_from_successful_transport_controls(self):
         self.client.send_read.side_effect = [response(), None, response()]

@@ -39,9 +39,12 @@ PR9_COMPARE_VARIANTS = PR8_COMPARE_VARIANTS + (
     "lan_discovery", "lan_state", "lan_group1", "lan_group1_compact",
     "lan_group4_lua", "lan_group4_compact",
 )
-COMPARE_VARIANTS = PR9_COMPARE_VARIANTS + (
+PR11_COMPARE_VARIANTS = PR9_COMPARE_VARIANTS + (
     "state_uart", "group1_homekit", "group4_uart", "group4_iobroker",
     "group4_nodered", "capabilities_nodered",
+)
+COMPARE_VARIANTS = PR11_COMPARE_VARIANTS + (
+    "group0_compact", "group3_compact", "humidity_b1", "louver_vertical_b1",
 )
 COMMANDS = LEGACY_COMMANDS + (COMPARE_NAME,)
 CORE_SCRIPT = "/config/midea-diagnostics/core-actions/core-cloud-probe.py"
@@ -58,6 +61,7 @@ COMPARE_ARGUMENT = compare_argument(COMPARE_VARIANTS)
 PR7_COMPARE_ARGUMENT = compare_argument(PR7_COMPARE_VARIANTS)
 PR8_COMPARE_ARGUMENT = compare_argument(PR8_COMPARE_VARIANTS)
 PR9_COMPARE_ARGUMENT = compare_argument(PR9_COMPARE_VARIANTS)
+PR11_COMPARE_ARGUMENT = compare_argument(PR11_COMPARE_VARIANTS)
 BEGIN = "# BEGIN MIDEA CLOUD PROBE ACTIONS (managed)"
 END = "# END MIDEA CLOUD PROBE ACTIONS (managed)"
 OWNER = "midea-cloud-control/ha-probe-actions/v1"
@@ -205,7 +209,8 @@ def within_config(base, relative):
     return target
 
 
-def render_block(indent="", *, root=False, newline="\n", legacy=False, pr7=False, pr8=False, pr9=False):
+def render_block(indent="", *, root=False, newline="\n", legacy=False, pr7=False, pr8=False, pr9=False,
+                 pr11=False):
     body_indent = "  " if root else indent
     lines = [indent + BEGIN]
     if root:
@@ -214,14 +219,15 @@ def render_block(indent="", *, root=False, newline="\n", legacy=False, pr7=False
         lines.append(f'{body_indent}{name}: "python3 -E -s {CORE_SCRIPT} {mode}"')
     if not legacy:
         argument = (PR7_COMPARE_ARGUMENT if pr7 else PR8_COMPARE_ARGUMENT if pr8 else
-                    PR9_COMPARE_ARGUMENT if pr9 else COMPARE_ARGUMENT)
+                    PR9_COMPARE_ARGUMENT if pr9 else PR11_COMPARE_ARGUMENT if pr11 else COMPARE_ARGUMENT)
         lines.append(f'{body_indent}{COMPARE_NAME}: "python3 -E -s {CORE_SCRIPT} {argument}"')
     lines.append(indent + END)
     return newline.join(lines) + newline
 
 
 def recognized_blocks(indent="", *, root=False):
-    return (render_block(indent, root=root), render_block(indent, root=root, pr9=True),
+    return (render_block(indent, root=root), render_block(indent, root=root, pr11=True),
+            render_block(indent, root=root, pr9=True),
             render_block(indent, root=root, pr8=True),
             render_block(indent, root=root, pr7=True),
             render_block(indent, root=root, legacy=True))
@@ -691,7 +697,7 @@ def run(args):
         validate_managed_files(directory, relative_config)
         manifest = {
             "owner": OWNER, "revision": args.revision, "configuration": relative_config,
-            "action_schema_version": 5, "commands": list(COMMANDS),
+            "action_schema_version": 6, "commands": list(COMMANDS),
             "compare_variants": list(COMPARE_VARIANTS),
             "files": {name: sha256(data) for name, data in sources.items()},
         }

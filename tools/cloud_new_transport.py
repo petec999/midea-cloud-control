@@ -4,7 +4,7 @@ Protocol reference: https://github.com/veghadam/midea-cloud-cli/blob/
 4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py
 Only the cloud framing/crypto is adapted; measurements use msmart-ng decoding,
 while metadata and capability declarations use narrow parsers. Device reads
-are restricted to the existing msmart queries and thirteen fixed query layouts.
+are restricted to the existing msmart queries and seventeen fixed query layouts.
 No device-control API is implemented. No request is automatically retried.
 
 The protocol reference is distributed under the following license:
@@ -34,7 +34,7 @@ SOFTWARE.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
 import json
@@ -109,6 +109,17 @@ MAX_LAN_TOKEN_BYTES = 1024
 # c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a, lib/ac.js, lib/ac_common.js
 # and test/01_cmds.spec.js. Both source fixtures explicitly have PV=3,
 # header[3]=0 and no extra message ID; B5's third byte is fixed 0x11.
+# Compact groups 0/3 and single-property B1 layout: midea-local at
+# 3a44bc5c6a67e26d64690ffed3fb421830eaf336, devices/ac/message.py,
+# MessageGroupDataQuery, MessageNewProtocolQuery and NewProtocolTags.
+# Group 3 hardware evidence and its raw-speed interpretation are documented in
+# https://github.com/midea-lan/midea-local/pull/736 (merged as
+# d8027fc3c8c37d64cc0cd2ae1d227a56874f1d12). The source uses raw * 8 RPM,
+# while the engineer display labels the matching raw value as set speed.
+# B1 tags 0015 (indoor humidity) and 0009 (vertical louver) are individual
+# read properties, never a property scan or a B0 write. The public B1 capture
+# https://github.com/wuwentao/midea_ac_lan/issues/102 independently confirms
+# LE tag, status, length, value, one trailing message ID and Dallas CRC8.
 # Tuple entries: prefix, body length, PV, message type, body CRC, source
 # shape, message-ID offset (None if absent), UART header XOR.
 _KNOWN_READ_LAYOUTS = MappingProxyType({
@@ -131,6 +142,14 @@ _KNOWN_READ_LAYOUTS = MappingProxyType({
                        7, 3, 3, True, "nodered_group4_body_7", None, False),
     "capabilities_nodered": (bytes.fromhex("b50111"),
                             4, 3, 3, True, "nodered_b5_first", None, False),
+    "group0_compact": (bytes.fromhex("412101400001"),
+                       7, 0, 3, True, "compact_body_7", None, False),
+    "group3_compact": (bytes.fromhex("412101430001"),
+                       7, 0, 3, True, "compact_body_7", None, False),
+    "humidity_b1": (bytes.fromhex("b1011500"),
+                    6, 0, 3, True, "b1_single_property_body_6", 4, False),
+    "louver_vertical_b1": (bytes.fromhex("b1010900"),
+                           6, 0, 3, True, "b1_single_property_body_6", 4, False),
 })
 
 # Match the response family/group to the named request before invoking a
@@ -149,7 +168,14 @@ _KNOWN_READ_RESPONSES = MappingProxyType({
     "group4_iobroker": (0xC1, 4),
     "group4_nodered": (0xC1, 4),
     "capabilities_nodered": (0xB5, None),
+    "group0_compact": (0xC1, 0),
+    "group3_compact": (0xC1, 3),
+    "humidity_b1": (0xB1, None),
+    "louver_vertical_b1": (0xB1, None),
 })
+
+_B1_READ_TAGS = MappingProxyType({"humidity_b1": 0x0015, "louver_vertical_b1": 0x0009})
+_DIAGNOSTIC_READ_VARIANTS = frozenset({"group0_compact", "group3_compact", *_B1_READ_TAGS})
 
 # Only one-byte capability enums explicitly decoded by the pinned AC sources.
 # Unknown IDs are structurally checked, then discarded without logging.
@@ -306,6 +332,115 @@ class CapabilitiesDeclarationResponse:
     @property
     def id(self):
         return 0xB5
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticReadResponse:
+    """One validated, named diagnostic reply with a narrow public projection."""
+
+    _cloud_read_metadata: _AAResponseMetadata
+    payload: bytes = field(repr=False)
+    query_variant: str
+    observation: str
+    status_detail: str
+    _values: tuple[tuple[str, int], ...] = field(repr=False)
+    device_status_code: int | None = None
+
+    @property
+    def id(self):
+        return self.payload[0]
+
+
+def diagnostic_read_values(response):
+    """Return whitelisted values and interpretation limits, never raw frames."""
+    if type(response) is not DiagnosticReadResponse:
+        raise ValueError("Expected a validated diagnostic read")
+    result = {
+        "observation": response.observation,
+        "status_detail": response.status_detail,
+        "values": dict(response._values),
+        "units_verified": False,
+    }
+    if response.device_status_code is not None:
+        result["device_status_code"] = response.device_status_code
+    if response.query_variant == "group0_compact":
+        result["counter_semantics_verified"] = False
+    elif response.query_variant == "group3_compact":
+        result["rpm_interpretation"] = "source_derived_unverified_actual_vs_target"
+    return result
+
+
+def _decode_diagnostic_read(payload, metadata, variant):
+    """Parse only the fixed fields needed by these four named diagnostics."""
+    payload = bytes(payload)
+
+    def result(observation, detail, values=None, device_status_code=None):
+        return DiagnosticReadResponse(
+            metadata, payload, variant, observation, detail,
+            tuple((values or {}).items()), device_status_code,
+        )
+
+    if variant in ("group0_compact", "group3_compact"):
+        group = 0 if variant == "group0_compact" else 3
+        minimum = 19 if group == 0 else 11
+        if (len(payload) < minimum or payload[0] != 0xC1
+                or payload[3] not in (group, 0x40 | group)):
+            raise NewCloudError("invalid_frame", stage="protocol")
+        if group == 3:
+            raw = payload[10]
+            return result("received", "raw_fan_speed_with_unverified_rpm_scale", {
+                "outdoor_fan_speed_raw": raw,
+                "outdoor_fan_speed_source_rpm": raw * 8,
+            })
+        # Source C1/40 layout: three day(BE16)/hour/minute/second groups.
+        # These are operating-time counters, not a measured compressor run
+        # time or a power/energy measurement. Missing bytes never become zero.
+        values, valid = {}, True
+        for prefix, offset in (("electrify", 4), ("total_operating", 9),
+                               ("current_operating", 14)):
+            days = int.from_bytes(payload[offset:offset + 2], "big")
+            hours, minutes, seconds = payload[offset + 2:offset + 5]
+            for name, value in (("days", days), ("hours", hours),
+                                ("minutes", minutes), ("seconds", seconds)):
+                values[f"{prefix}_{name}_raw"] = value
+            valid = valid and hours < 24 and minutes < 60 and seconds < 60
+        return result(
+            "received" if valid else "invalid_value",
+            "raw_operating_time_counters" if valid else "counter_component_out_of_range",
+            values,
+        )
+
+    if variant not in _B1_READ_TAGS or len(payload) < 3 or payload[0] != 0xB1:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    count = payload[1]
+    if count == 0:
+        # B1/count0 plus exactly one trailing message ID.
+        if len(payload) != 3:
+            raise NewCloudError("invalid_frame", stage="protocol")
+        return result("missing", "requested_property_not_returned")
+    if count != 1 or len(payload) < 7:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    tag = int.from_bytes(payload[2:4], "little")
+    status, size = payload[4:6]
+    # Even unsuccessful properties must be structurally complete and match
+    # the exact requested tag. No extra TLV, duplicate or trailer is accepted.
+    if tag != _B1_READ_TAGS[variant] or len(payload) != 7 + size:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    if status != 0:
+        return result("device_status", "property_status_nonzero", device_status_code=status)
+    if size == 0:
+        return result("missing", "requested_property_empty")
+    if size != 1:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    raw = payload[6]
+    if variant == "louver_vertical_b1":
+        # The field is a device code. Do not invent physical angle degrees.
+        return result("received", "raw_louver_code", {"louver_vertical_raw": raw})
+    if raw in (0, 0xFF):
+        return result("missing", "humidity_zero_sentinel" if raw == 0 else "humidity_ff_sentinel")
+    if raw > 100:
+        return result("invalid_value", "humidity_out_of_range", {"indoor_humidity_raw": raw})
+    return result("received", "source_reported_humidity", {"indoor_humidity_percent": raw})
 
 
 def response_metadata(response):
@@ -561,6 +696,13 @@ def _decode_response(data, *, expected_variant=None):
         if (data[9] != 3 or data[10] != family
                 or (group is not None and (payload_length < 4 or data[13] & 15 != group))):
             raise NewCloudError("invalid_frame", stage="protocol")
+    if expected_variant in _DIAGNOSTIC_READ_VARIANTS:
+        payload = data[10:-2]
+        # msmart deliberately skips payload validation for B1; this focused
+        # path requires the same CRC8/checksum alternatives as other AC reads.
+        if data[-2] not in (_query_crc8(payload), (-sum(payload)) & 255):
+            raise NewCloudError("decode_error", stage="protocol")
+        return _decode_diagnostic_read(payload, metadata, expected_variant)
     if data[10] == 0xB5:
         if data[9] != 3:
             raise NewCloudError("invalid_frame", stage="protocol")

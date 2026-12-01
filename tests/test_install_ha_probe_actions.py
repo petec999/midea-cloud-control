@@ -106,6 +106,7 @@ class InstallerTests(unittest.TestCase):
             'lan_group4_lua', 'lan_group4_compact',
             'state_uart', 'group1_homekit', 'group4_uart', 'group4_iobroker',
             'group4_nodered', 'capabilities_nodered',
+            'group0_compact', 'group3_compact', 'humidity_b1', 'louver_vertical_b1',
         })
 
     def test_exact_legacy_blocks_upgrade_in_supported_locations(self):
@@ -148,17 +149,18 @@ class InstallerTests(unittest.TestCase):
 
     def test_existing_install_upgrade_updates_manifest_and_rolls_back_failed_reload(self):
         for old_schema, fail_reload in ((1, False), (1, True), (2, False), (2, True),
-                                       (3, False), (3, True), (4, False), (4, True)):
+                                       (3, False), (3, True), (4, False), (4, True),
+                                       (5, False), (5, True)):
             with self.subTest(old_schema=old_schema, fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
                 main = base / 'configuration.yaml'
                 old_config = '# keep original\n' + installer.render_block(
                     root=True, legacy=old_schema == 1, pr7=old_schema == 2,
-                    pr8=old_schema == 3, pr9=old_schema == 4)
+                    pr8=old_schema == 3, pr9=old_schema == 4, pr11=old_schema == 5)
                 main.write_text(old_config)
                 directory = base / 'midea-diagnostics' / 'core-actions'
                 directory.mkdir(parents=True, mode=0o700)
-                old_names = installer.SOURCE_FILES if old_schema == 4 else installer.LEGACY_SOURCE_FILES
+                old_names = installer.SOURCE_FILES if old_schema >= 4 else installer.LEGACY_SOURCE_FILES
                 old_sources = {name: b'# old installed source\n' for name in old_names}
                 new_sources = {name: b'# new installed source\n' for name in installer.SOURCE_FILES}
                 for name, data in old_sources.items():
@@ -196,7 +198,7 @@ class InstallerTests(unittest.TestCase):
                 else:
                     updated = json.loads((directory / installer.MANIFEST).read_bytes())
                     self.assertEqual(updated['revision'], 'b' * 40)
-                    self.assertEqual(updated['action_schema_version'], 5)
+                    self.assertEqual(updated['action_schema_version'], 6)
                     self.assertEqual(updated['commands'], list(installer.COMMANDS))
                     self.assertEqual(updated['compare_variants'], list(installer.COMPARE_VARIANTS))
                     self.assertEqual(main.read_text(), '# keep original\n' + installer.render_block(root=True))
@@ -258,25 +260,28 @@ class InstallerTests(unittest.TestCase):
         (directory / 'lan_read_transport.py').write_text('# user maintained\n')
         self.assert_error('managed_changed', installer.validate_managed_files, directory, 'configuration.yaml')
 
-    def test_exact_pr9_blocks_upgrade_and_modified_template_is_rejected(self):
-        original = 'shell_command:\n  old: "keep"\n' + installer.render_block('  ', pr9=True)
-        self.main.write_text(original)
-        self.assertEqual(installer.plan_configuration(self.base), (
-            self.main, ('shell_command:\n  old: "keep"\n' + installer.render_block('  ')).encode(), True))
-        included = self.base / 'pr9-commands.yaml'
-        included.write_text('old: "keep"\n' + installer.render_block(pr9=True))
-        self.main.write_text('shell_command: !include pr9-commands.yaml\n')
-        self.assertEqual(installer.plan_configuration(self.base), (
-            included, ('old: "keep"\n' + installer.render_block()).encode(), True))
-        included.write_text(installer.render_block(pr9=True).replace('lan_state', 'arbitrary_mode'))
-        self.assert_error('managed_changed', installer.plan_configuration, self.base)
-        directory = self.base / 'pr9-commands'
-        directory.mkdir()
-        target = directory / 'midea_cloud_probe_actions.yaml'
-        target.write_text(installer.render_block(pr9=True))
-        self.main.write_text('shell_command: !include_dir_merge_named pr9-commands\n')
-        self.assertEqual(installer.plan_configuration(self.base), (
-            target, installer.render_block().encode(), True))
+    def test_exact_pr9_and_pr11_blocks_upgrade_and_modified_templates_are_rejected(self):
+        for version in ('pr9', 'pr11'):
+            with self.subTest(version=version):
+                previous = {version: True}
+                original = 'shell_command:\n  old: "keep"\n' + installer.render_block('  ', **previous)
+                self.main.write_text(original)
+                self.assertEqual(installer.plan_configuration(self.base), (
+                    self.main, ('shell_command:\n  old: "keep"\n' + installer.render_block('  ')).encode(), True))
+                included = self.base / f'{version}-commands.yaml'
+                included.write_text('old: "keep"\n' + installer.render_block(**previous))
+                self.main.write_text(f'shell_command: !include {version}-commands.yaml\n')
+                self.assertEqual(installer.plan_configuration(self.base), (
+                    included, ('old: "keep"\n' + installer.render_block()).encode(), True))
+                included.write_text(installer.render_block(**previous).replace('lan_state', 'arbitrary_mode'))
+                self.assert_error('managed_changed', installer.plan_configuration, self.base)
+                directory = self.base / f'{version}-commands'
+                directory.mkdir()
+                target = directory / 'midea_cloud_probe_actions.yaml'
+                target.write_text(installer.render_block(**previous))
+                self.main.write_text(f'shell_command: !include_dir_merge_named {version}-commands\n')
+                self.assertEqual(installer.plan_configuration(self.base), (
+                    target, installer.render_block().encode(), True))
 
     def test_conflicts_edited_markers_and_duplicate_roots_are_refused(self):
         cases = [

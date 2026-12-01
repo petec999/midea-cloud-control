@@ -527,6 +527,98 @@ The meaningful next evidence remains an actual matching C1/B5 reply with
 working surrounding controls. New measurements must be validated before they
 become production sensors or COP inputs.
 
+### Airwell and clone review: four new reads prepared, not yet tried live
+
+This next extension follows the completed six source-layout trials above.
+It adds **four fixed query variants**, bringing the comparison list from 19
+to 23 while keeping four HA shell actions. The installer uses schema 6 and
+recognizes the exact previous schema-5 block for an in-place upgrade with
+backup and rollback. No live result from these four variants is claimed here.
+
+#### Airwell's own diagnostic documentation
+
+The official [HDH service manual, Rev01, 2020-02-21](https://lh.airwell-res.com/sites/default/files/product_uploads/20AW-SERVICE%20MANUAL%20HDH-EN-20200221-Rev01.pdf#page=20)
+includes AW-HDH012-N91. Section 1.17 and the table on printed pages 16–17
+(PDF pages 20–21) describe local display diagnostics: FT/Fr for requested and
+actual compressor frequency, T1/T2/T3/T4/Tb/TP/TH temperatures, IF/OF fans,
+LA expansion-valve position, CT continuous compressor runtime and ST stop
+cause. The frequency display spans 0–159 Hz. This is a family-level
+pilot/display interface, not an AA/AC or NetHome API specification; the table
+does not establish which fields our Wi-Fi module exposes or supply power/COP.
+The [official HDH product page](https://www.airwell-pro.de/product/wandsplitgerat-monosplit-multisplit-hdh/)
+also describes installer access to sensor/compressor parameters. No local
+service-mode sequence or device-setting command was sent in this review.
+
+#### New source-backed query families
+
+| Variant | Source evidence and output | Interpretation limit |
+| --- | --- | --- |
+| `group3_compact` | C1 group 3, payload byte 10; `outdoor_fan_speed_raw` plus source conversion ×8 | Actual-versus-target speed and RPM scaling are unverified on this appliance |
+| `group0_compact` | C1 group 0; three sets of raw days/hours/minutes/seconds | Generic operating counters; not identified as compressor runtime |
+| `humidity_b1` | One B1 tag `0015`; values 1–100 reported as humidity | 0/255 are missing, 101–254 invalid; no sensor validation yet |
+| `louver_vertical_b1` | One B1 tag `0009`; raw position code | No assumption that the code is an angle in degrees |
+
+The compact group and B1 definitions are in pinned
+[midea-local AC messages](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/devices/ac/message.py).
+The group-3 change [midea-local PR 736](https://github.com/midea-lan/midea-local/pull/736)
+was tested upstream on MFAG70VB-N/MFAG70VB-W V3. Its engineer-screen comparison
+supports the raw byte; the screen's set-speed label and plugin's ×8 RPM
+interpretation are retained as a qualification, not resolved by assumption.
+The [public B1 captures in issue 102](https://github.com/wuwentao/midea_ac_lan/issues/102)
+show humidity values on other models independently of zero-valued group-4
+responses. They also establish a trailing message-ID byte and payload CRC.
+These captures support the narrow parser, not compatibility with this Airwell.
+
+Each B1 query asks for one property because an unsupported property can cause
+an otherwise useful multi-property response to be empty. Replies must match
+the exact tag, status/length structure, one trailing message-ID and payload
+integrity. Empty/missing values, nonzero device status and invalid values
+remain distinguishable, with validated header metadata retained. No B0 write,
+error-property scan, guessed temperature tag or new account path was added.
+
+#### Model identification and paths that are still conditional
+
+Bounded discovery now retains only the documented nonunique model code at
+decrypted payload bytes `[17:25]` and the complete two-byte subtype at
+`[57+n:59+n]`, where `n` is the SSID length. These offsets come from pinned
+[midea-local discovery](https://github.com/midea-lan/midea-local/blob/0b8cb623a6c402017ffde1fbf96ba70cfb3da5e5/midealocal/discover.py).
+The code requires eight ASCII alphanumeric characters; a missing or partial
+subtype stays null, so absent data cannot become subtype 0. Contradictory
+valid metadata from one endpoint clears both fields. The cloud `modelNumber`,
+protocol model code and commercial model designation remain separate.
+Full serial numbers, MACs, names, addresses and keys are not exported.
+This extension uses the existing discovery read and performs no token lookup,
+LAN handshake or automatic decoder activation.
+
+[Midea LAN issue 318](https://github.com/wuwentao/midea-lan/issues/318)
+and [PR 319](https://github.com/wuwentao/midea-lan/pull/319) document passive
+A5 notifications for protocol model `00000Q1A`, subtype 0, with candidate
+compressor frequency, outdoor input power and coil temperatures. That change
+adds a model-gated notification decoder, not a query or a NetHome subscription.
+Its energy cross-check integrates the same reported power; it is not an
+independent electricity-meter validation. Our appliance's corresponding
+protocol model/subtype have not yet been obtained. No A5 query was invented,
+and no type-04 notification was repurposed as a command.
+
+The clone survey also distinguishes physical interfaces from cloud queries:
+
+- [MRCOOL, Senville and Pioneer outdoor telemetry](https://github.com/fmck3516/midea-telemetry-esphome/blob/dd298b68bf1e74b0a58b815a1b296ee3a3bca8e7/README.md)
+  uses a separate TEST-port clock/data bus, not the AA/AC Wi-Fi transport;
+  those captures do not establish Airwell HDH port compatibility.
+- [LinzN's Midea integration](https://github.com/LinzN/midea-ac/blob/adba8e9cde62152ea5895b239b06640ec6ca38bd/src/main/java/de/mirranet/midea/ac/protocol/AcMessages.java)
+  uses the already known C1 group layouts; the additional brands do not yield
+  a different wire-level service query.
+- [ashevchuk's iCheck client](https://github.com/ashevchuk/midea-ac/blob/b7323d1d8cbdc18de4e2a667bcd2d454c94045da/ac-check.pl)
+  uses another app/host family and includes an active-check operation. It is
+  not demonstrated as a numeric telemetry read for our selected NetHome Plus
+  session, so it was not invoked or ported.
+
+The next live evidence will be one bounded sequence per new query plus a
+discovery-only metadata read after installing this revision. A valid reply
+will need validation before it can become a production sensor or an input
+to heating-efficiency calculations. The prior NetHome token failure is not
+retried, and the known failed queries are not rerun without new evidence.
+
 ## Primary comparison sources
 
 - [msmart-ng command encoder and response parser](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/device/AC/command.py)
