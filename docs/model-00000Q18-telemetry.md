@@ -110,3 +110,48 @@ Branch `research/q18-test-port-offline` intentionally leaves the production inte
 - Tests: nine offline TEST decoder cases, four C0 helper tests including the published counterexample, and a mocked sensor setup/availability smoke test passed locally. The actual HA dependency stack was not available locally, so the complete HA test suite and live installation have not been tested.
 
 Read-only HA check: the published cloud-new probe report finished 09:53:15 UTC (10:53:15 CET) on 2026-12-01. Initial C0 succeeded with 19-byte payload; group 1 returned 3176, final C0 3106. Status inconclusive. The already existing error-code sensor currently reports zero, but HA's long-term statistics are unavailable for it. No device requests were made in this follow-up, and nothing was deployed to HA. No new physical measurements have been obtained from Q18/0.
+
+
+## C0 comparative capture and guarded patch installation (2026-12-01)
+
+Analyzed the complete C0 RX windows in the public MideaUART issue #18
+([defrost](https://github.com/dudanov/MideaUART/issues/18#issuecomment-2477692767),
+[heating after defrost](https://github.com/dudanov/MideaUART/issues/18#issuecomment-2477700986)).
+All 27 defrost and 23 heating C0 frames passed their outer length and checksum
+checks. Each has a 23-byte response payload after removing the 10-byte frame
+header and the two checksum bytes. Only payload index 11 (known indoor
+temperature: 98 versus 96) and index 22 (varying possible message/sequence
+byte) differed between windows. Index 16 remained zero. No exclusive
+defrost marker is established. This capture is not Q18/0 and its payload
+length differs from the observed 19-byte Q18 C0. Do not copy byte
+interpretations across layouts.
+
+The additional offline tool `tools/c0_capture_compare.py` compares labeled
+windows of equal payload length and reports unknown differences without
+assigning them meanings. The coordinator now has explicitly opt-in trace
+logging using the dedicated logger
+`custom_components.midea_cloud_control.c0_trace`. It logs only the already
+validated C0 payload on successful normal polls, no credentials, cloud
+envelope or appliance ID. It does not emit a trace when DEBUG is merely
+inherited from another logger. Capture only one appliance at a time:
+the trace has no appliance identity. No physical values are inferred.
+
+The installer is pinned to research revision `b511c5c35de561ba8fe88cee8eb024c7e1976a0d`.
+Its own immutable commit is `058b9a6b2eb2e96e27e72a199cacd2a50dfb4e71`.
+Default is preflight only. To apply, use `--apply`. It verifies existing
+and downloaded file blob hashes, checks Python syntax, saves the changed
+files under a private backup directory, and attempts rollback if a write
+fails. It makes no device requests and does not restart Home Assistant.
+A Core restart is required to load modified Python code; after a restart,
+enable only the dedicated logger with `logger.set_level`, collect a bounded
+window and return that logger to INFO. Keep raw captures private. Never
+infer compressor Hz or defrost without independent validation.
+
+Twelve additional offline tests passed locally: five comparison tests,
+three logging tests and four installer tests. Local Git blob hashes for
+the tested analyzer, its tests, the logging helper and the installer
+match the published branch. Full HA runtime and real Q18 capture remain
+untested. The active HA installation is registered with the upstream HACS
+repository, not this research fork. No remote terminal action is available
+through the current connector, so no HA files were modified and no restart,
+logging change, appliance command or new cloud request was made.
