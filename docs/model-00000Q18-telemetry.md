@@ -1,5 +1,23 @@
 # 00000Q18 / subtype 0 — Airwell/Midea telemetry leads (2026-12-01)
 
+## Passive C0 byte-diff: two observed temperature states (2026-12-01)
+
+A read-only comparison of **two actual Jaśminowa C0 payloads**, taken at different times with the appliance reported off, gives a narrow reproducible result. No new cloud request or device operation is needed for this comparison.
+
+| Observation | Earlier | Later |
+| --- | --- | --- |
+| HA reported indoor | 30.0°C | 24.5°C |
+| HA reported outdoor | 1.0°C | −1.0°C |
+| C0 byte 11 (zero-based) | 0x6E = 110 | 0x63 = 99 |
+| C0 byte 12 (zero-based) | 0x34 = 52 | 0x30 = 48 |
+| Other bytes | identical across both 19-byte payloads | identical |
+
+The upstream **msmart-ng StateResponse** parser identifies indexes 11 and 12 as indoor and outdoor temperature. Base Celsius is **(raw byte − 50) / 2**, with extra precision carried by nibbles of byte 15. In both captures byte 15 is zero: (110−50)/2=30; (99−50)/2=24.5; (52−50)/2=1; (48−50)/2=−1. This is independently confirmed by the [pinned msmart-ng parser](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/device/AC/command.py).
+
+The available HA Core log window 18:45:25–18:50:25 CET additionally contains 11 successive identical C0 payloads roughly 30 seconds apart. No varying service measurement can be inferred from these constant frames during this **off** period. This does not show what changes when the compressor actually runs and does not prove that the appliance lacks additional sensors.
+
+**Consequence:** the room/outdoor temperature offsets are validated on this device. We still have **zero validated** compressor Hz, coil temperature, fan RPM, defrost or internal power readings for this cloud connection. C1/B1/B5 error 3176 observations are unchanged. Further useful evidence needs an actually different transport or valid reply, ideally model-verified authenticated serial/LAN capture or local Airwell service display. Do not retry the same C1 commands based only on this diff.
+
 ## Grounded identity and latest read-only experiments
 
 The selected Jaśminowa Airwell unit was verified via local UDP discovery:
