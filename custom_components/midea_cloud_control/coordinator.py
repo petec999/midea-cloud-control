@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from msmart.device.AC.command import StateResponse
 
+from .c0_diagnostics import log_c0
 from .client import CloudError, MideaCloudClient
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 
@@ -33,7 +34,9 @@ class MideaCloudCoordinator(DataUpdateCoordinator[StateResponse]):
 
     async def _async_update_data(self) -> StateResponse:
         try:
-            return await self.client.query(self.appliance_id)
+            response = await self.client.query(self.appliance_id)
+            log_c0(getattr(response, "payload", None))
+            return response
         except CloudError as err:
             raise UpdateFailed(f"Cloud query failed: {err}") from err
 
