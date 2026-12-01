@@ -28,13 +28,42 @@ KNOWN_QUERY_FIXTURES = {
     "group1_compact": "aa11ac000000000000034121014100013c5f",
     "group4_lua": "aa20ac000000000000034121014400000000000000000000000000000000013653",
     "group4_compact": "aa11ac00000000000003412101440001098f",
+    # Independently matched with midea-local 15.3.0 MessageQueryAppliance.
+    "appliance_info": "aa1dac000000000000a00000000000000000000000000000000000000097",
+    # Exact first/second capability queries from the reviewed private Lua.
+    "capabilities_lua_first": "aa0eac00000000000303b501004d3d",
+    "capabilities_lua_second": "aa0fac00000000000303b50101012166",
+}
+KNOWN_QUERY_SHAPES = {
+    "state_lua": ("lua_body_22", 0, 3, True),
+    "group1_compact": ("compact_body_7", 0, 3, True),
+    "group4_lua": ("lua_body_22", 0, 3, True),
+    "group4_compact": ("compact_body_7", 0, 3, True),
+    "appliance_info": ("appliance_info_body_19", 0, 0xA0, False),
+    "capabilities_lua_first": ("lua_b5_first", 3, 3, True),
+    "capabilities_lua_second": ("lua_b5_second", 3, 3, True),
 }
 
 
-def frame(payload):
-    raw = bytes([0xAA, 11 + len(payload), 0xAC, 0, 0, 0, 0, 0, 0, 3])
-    raw += payload + bytes([crc8.calculate(payload)])
+def aa_frame(body, *, protocol_version=0, message_type=3):
+    raw = bytes([0xAA, 10 + len(body), 0xAC, 0, 0, 0, 0, 0,
+                 protocol_version, message_type]) + body
     return raw + bytes([(-sum(raw[1:])) & 255])
+
+
+def frame(payload, *, protocol_version=0, message_type=3):
+    return aa_frame(payload + bytes([crc8.calculate(payload)]),
+                    protocol_version=protocol_version, message_type=message_type)
+
+
+def appliance_info_frame(protocol_version=8, body=b"SYNTHETIC-PRIVATE-SERIAL"):
+    return aa_frame(body, protocol_version=protocol_version, message_type=0xA0)
+
+
+def capabilities_frame(energy=4, *, protocol_version=3):
+    # Two declared TLVs: energy enum and modes enum; then [more flag, msg ID].
+    return frame(bytes([0xB5, 2, 0x16, 2, 1, energy, 0x14, 2, 1, 1, 1, 42]),
+                 protocol_version=protocol_version)
 
 
 def state_frame():
@@ -118,12 +147,15 @@ class CryptoAndFrameTests(unittest.TestCase):
                     raw = command.tobytes()
                     self.assertEqual(raw.hex(), expected)
                     self.assertEqual(raw[1] + 1, len(raw))
-                    self.assertEqual(raw[2:10], bytes([0xAC, 0, 0, 0, 0, 0, 0, 3]))
-                    self.assertEqual(raw[-2], crc8.calculate(raw[10:-2]))
+                    shape, pv, message_type, body_crc = KNOWN_QUERY_SHAPES[variant]
+                    self.assertEqual(raw[2:10], bytes([0xAC, 0, 0, 0, 0, 0, pv, message_type]))
+                    if body_crc:
+                        self.assertEqual(raw[-2], crc8.calculate(raw[10:-2]))
+                    else:
+                        self.assertEqual(raw[10:-1], bytes(19))
                     self.assertEqual(raw[-1], (-sum(raw[1:-1])) & 255)
                     self.assertEqual(command.request_length, len(raw))
-                    self.assertEqual(command.source_shape,
-                                     "lua_body_22" if variant.endswith("lua") else "compact_body_7")
+                    self.assertEqual(command.source_shape, shape)
         # The Lua C0 is intentionally shorter than the existing msmart C0.
         self.assertEqual(len(bytes.fromhex(KNOWN_QUERY_FIXTURES["state_lua"])), 33)
         self.assertEqual(len(ac.GetStateCommand().tobytes()), 34)
@@ -146,9 +178,136 @@ class CryptoAndFrameTests(unittest.TestCase):
                 self.assertEqual(last[-2], crc8.calculate(last[10:-2]))
                 self.assertEqual(last[-1], (-sum(last[1:-1])) & 255)
         with patch.object(transport.secrets, "randbelow", side_effect=AssertionError("no ID")):
-            for variant in ("group1_compact", "group4_compact"):
+            for variant in ("group1_compact", "group4_compact", "appliance_info",
+                            "capabilities_lua_first", "capabilities_lua_second"):
                 self.assertEqual(transport.KnownReadCommand(variant).tobytes().hex(),
                                  KNOWN_QUERY_FIXTURES[variant])
+
+    def test_metadata_belongs_to_verified_response_and_is_a_fresh_copy(self):
+        raw = bytearray(state_frame())
+        raw[8] = 8
+        raw[-1] = (-sum(raw[1:-1])) & 255
+        response = transport._decode_response(bytes(raw) + bytes(8))
+        expected = {"protocol_version": 8, "message_type": 3, "frame_length": len(raw)}
+        self.assertEqual(transport.response_metadata(response), expected)
+        exported = transport.response_metadata(response)
+        exported["protocol_version"] = 255
+        self.assertEqual(transport.response_metadata(response), expected)
+        with self.assertRaises((AttributeError, TypeError)):
+            response._cloud_read_metadata.protocol_version = 255
+        for absent in (None, {}, ac.StateResponse(state_frame()[10:-2])):
+            self.assertEqual(transport.response_metadata(absent), {})
+        response._cloud_read_metadata = {"protocol_version": 255, "token": "secret"}
+        self.assertEqual(transport.response_metadata(response), {})
+
+    def test_appliance_info_retains_only_header_metadata_and_length(self):
+        secret = b"PRIVATE-SERIAL-MAC-SUBTYPE-DO-NOT-REPORT"
+        raw = appliance_info_frame(8, secret)
+        response = transport._decode_response(raw, expected_variant="appliance_info")
+        self.assertIs(type(response), transport.ApplianceInfoResponse)
+        self.assertIsNone(response.id)
+        self.assertEqual(response.payload_length, len(secret))
+        self.assertFalse(hasattr(response, "payload"))
+        self.assertEqual(transport.response_metadata(response), {
+            "protocol_version": 8, "message_type": 0xA0, "frame_length": len(raw)})
+        for rendered in (repr(response), json.dumps(transport.response_metadata(response))):
+            self.assertNotIn(secret.decode(), rendered)
+            self.assertNotIn(secret.hex(), rendered)
+        for index in range(len(raw)):
+            broken = bytearray(raw)
+            broken[index] ^= 1
+            with self.subTest(index=index), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(bytes(broken), expected_variant="appliance_info")
+
+    def test_a0_without_payload_crc_is_exclusive_to_the_appliance_info_read(self):
+        with self.assertRaises(transport.NewCloudError):
+            transport._decode_response(appliance_info_frame())
+        for raw in (state_frame(), capabilities_frame(),
+                    aa_frame(b"\xb5\x00", protocol_version=3)):
+            with self.subTest(size=len(raw)), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(raw, expected_variant="appliance_info")
+        # A B5 frame with only an outer checksum cannot bypass its payload CRC.
+        with self.assertRaises(transport.NewCloudError):
+            transport._decode_response(aa_frame(b"\xb5\x01\x16\x02\x01\x04", protocol_version=3))
+        wrong_device = bytearray(appliance_info_frame())
+        wrong_device[2] = 0xCC
+        wrong_device[-1] = (-sum(wrong_device[1:-1])) & 255
+        with self.assertRaises(transport.NewCloudError):
+            transport._decode_response(bytes(wrong_device), expected_variant="appliance_info")
+
+    def test_b5_reports_present_declarations_not_measurements_or_defaults(self):
+        response = transport._decode_response(capabilities_frame())
+        self.assertIs(type(response), transport.CapabilitiesDeclarationResponse)
+        self.assertEqual(response.id, 0xB5)
+        self.assertEqual(response.payload_length, 12)
+        self.assertFalse(hasattr(response, "payload"))
+        declarations = transport.capability_declarations(response)
+        self.assertEqual(declarations, {
+            "capability_ids": [0x0216, 0x0214],
+            "raw_enums": {"0x0216": 4, "0x0214": 1},
+            "declared_support": {
+                "energy_stats": True, "energy_setting": False, "energy_bcd": False,
+                "heat_mode": True, "cool_mode": True, "dry_mode": True, "auto_mode": True,
+            },
+            "additional_capabilities": True,
+        })
+        self.assertEqual(transport.response_metadata(response)["protocol_version"], 3)
+        self.assertNotIn("power", declarations)
+        self.assertNotIn("energy_kwh", declarations)
+        declarations["raw_enums"]["0x0216"] = 0
+        self.assertEqual(transport.capability_declarations(response)["raw_enums"]["0x0216"], 4)
+        # Empty capabilities carry no assertion about absent energy, fan or modes.
+        for trailer, more in ((b"", None), (b"\x01", None), (b"\x00\x01", False)):
+            empty = transport._decode_response(frame(b"\xb5\x00" + trailer))
+            self.assertEqual(transport.capability_declarations(empty), {
+                "capability_ids": [], "raw_enums": {}, "declared_support": {},
+                "additional_capabilities": more,
+            })
+        unknown_enum = transport._decode_response(capabilities_frame(255))
+        decoded = transport.capability_declarations(unknown_enum)
+        self.assertEqual(decoded["raw_enums"]["0x0216"], 255)
+        self.assertNotIn("energy_stats", decoded["declared_support"])
+
+    def test_b5_validates_all_tlvs_before_exposing_any_energy_declaration(self):
+        energy = b"\x16\x02\x01\x04"
+        invalid = (
+            b"\xb5", b"\xb5\x01", b"\xb5\x01\x16\x02",  # Missing count/header.
+            b"\xb5\x01\x16\x02\x01",  # Declared byte is missing.
+            b"\xb5\x02" + energy,  # Second declared TLV is absent.
+            b"\xb5\x02" + energy + energy,  # Ambiguous duplicate ID.
+            b"\xb5\x01\x16\x02\x00",  # Empty known enum is not zero.
+            b"\xb5\x01\x16\x02\x02\x04\x00",  # Extended enum not guessed.
+            b"\xb5\x01" + energy + b"\x00\x00\x00",  # Unknown trailer form.
+            b"\xb5\x02" + energy + b"\x99\x99\x04\x00",  # Later unknown TLV truncated.
+        )
+        for payload in invalid:
+            with self.subTest(payload_length=len(payload)), self.assertRaises(transport.NewCloudError) as ctx:
+                transport._decode_response(frame(payload))
+            self.assertEqual(transport.response_metadata(ctx.exception), {})
+            self.assertNotIn("energy", json.dumps(ctx.exception.details))
+        with self.assertRaises(ValueError):
+            transport.capability_declarations(transport._decode_response(state_frame()))
+
+    def test_b5_discards_unknown_values_and_checks_crc_even_when_outer_sum_is_valid(self):
+        secret = b"SYNTHETIC-SECRET-NOT-A-CAPABILITY"
+        payload = b"\xb5\x02\x99\x99" + bytes([len(secret)]) + secret + b"\x16\x02\x01\x04"
+        with patch.object(ac.Response, "construct", side_effect=AssertionError("no general decoder")):
+            response = transport._decode_response(frame(payload))
+        declarations = transport.capability_declarations(response)
+        self.assertEqual(declarations["capability_ids"], [0x0216])
+        self.assertEqual(declarations["raw_enums"], {"0x0216": 4})
+        for rendered in (repr(response), json.dumps(declarations)):
+            self.assertNotIn(secret.decode(), rendered)
+            self.assertNotIn(secret.hex(), rendered)
+            self.assertNotIn("39321", rendered)  # Unknown 0x9999 tag omitted too.
+        broken = bytearray(capabilities_frame())
+        broken[15] ^= 1
+        broken[-1] = (-sum(broken[1:-1])) & 255
+        with self.assertRaises(transport.NewCloudError) as ctx:
+            transport._decode_response(bytes(broken))
+        self.assertEqual(ctx.exception.details["status"], "decode_error")
+        with self.assertRaises(transport.NewCloudError):
+            transport._decode_response(frame(b"\xb5\x00", message_type=5))
 
     def test_group4_length_is_checked_before_library_parser(self):
         with patch.object(ac.Response, "construct") as decoder:
@@ -352,6 +511,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "group1_compact": (group_frame(), ac.Group1Response),
             "group4_lua": (group4_frame(), ac.Group4Response),
             "group4_compact": (group4_frame(), ac.Group4Response),
+            "appliance_info": (appliance_info_frame(), transport.ApplianceInfoResponse),
+            "capabilities_lua_first": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
+            "capabilities_lua_second": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
         }
         for variant, (reply, response_type) in examples.items():
             client = self.make_client()
@@ -367,6 +529,41 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             outgoing = transport._unwrap_m0(transport._parse_signed_csv(
                 transport._decrypt_text(data["order"], KEY, IV)))
             self.assertEqual(outgoing.hex(), KNOWN_QUERY_FIXTURES[variant])
+            client._api_request.assert_awaited_once()
+
+    async def test_errors_and_later_reads_do_not_reuse_prior_metadata_or_declarations(self):
+        client = self.make_client()
+        error = transport.NewCloudError("cloud_error", stage="request", cloud_error_code=3176)
+        client._api_request = AsyncMock(side_effect=[
+            encrypted_reply(envelope(appliance_info_frame(8))),
+            error,
+            encrypted_reply(envelope(capabilities_frame(4, protocol_version=3))),
+            encrypted_reply(envelope(frame(b"\xb5\x00", protocol_version=0))),
+        ])
+        first = await client.send_read("123", transport.KnownReadCommand("appliance_info"))
+        self.assertEqual(transport.response_metadata(first)["protocol_version"], 8)
+        with self.assertRaises(transport.NewCloudError) as ctx:
+            await client.send_read("123", transport.KnownReadCommand("capabilities_lua_first"))
+        self.assertEqual(transport.response_metadata(ctx.exception), {})
+        self.assertEqual(ctx.exception.details,
+                         {"status": "cloud_error", "stage": "request", "cloud_error_code": 3176})
+        third = await client.send_read("123", transport.KnownReadCommand("capabilities_lua_first"))
+        fourth = await client.send_read("123", transport.KnownReadCommand("capabilities_lua_second"))
+        self.assertEqual(transport.response_metadata(third)["protocol_version"], 3)
+        self.assertEqual(transport.response_metadata(fourth)["protocol_version"], 0)
+        self.assertEqual(transport.capability_declarations(third)["raw_enums"]["0x0216"], 4)
+        self.assertEqual(transport.capability_declarations(fourth)["raw_enums"], {})
+        self.assertEqual(transport.capability_declarations(fourth)["declared_support"], {})
+        self.assertNotIn("_cloud_read_metadata", vars(client))
+        self.assertEqual(client._api_request.await_count, 4)  # No retry after 3176.
+
+    async def test_appliance_info_rejects_unsolicited_other_response_families(self):
+        client = self.make_client()
+        for reply in (state_frame(), capabilities_frame(), group_frame()):
+            client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+            with self.subTest(reply_id=reply[10]), self.assertRaises(transport.NewCloudError) as ctx:
+                await client.send_read("123", transport.KnownReadCommand("appliance_info"))
+            self.assertEqual(transport.response_metadata(ctx.exception), {})
             client._api_request.assert_awaited_once()
 
     async def test_mutated_selectors_subclasses_and_wire_frames_are_rejected(self):

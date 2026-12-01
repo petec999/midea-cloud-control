@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one fixed, bounded read-only diagnostic from the Home Assistant Core.
 
-Only seven fixed positional modes are accepted. There are no command, account,
+Only ten fixed positional modes are accepted. There are no command, account,
 device-ID, host or password arguments. Reports contain decoded measurements
 and safe failure categories; authentication stays inside the local process.
 """
@@ -39,6 +39,9 @@ COMPARISON_VARIANTS = {
     "group1_compact": "group1",
     "group4_lua": "group4",
     "group4_compact": "group4",
+    "appliance_info": "appliance_info",
+    "capabilities_lua_first": "capabilities",
+    "capabilities_lua_second": "capabilities",
 }
 MODES.update({variant: (2, ("state_before", variant, "state_after"))
               for variant in COMPARISON_VARIANTS})
@@ -55,6 +58,19 @@ class ProbeBusy(Exception):
 
 class LibraryUnsupported(Exception):
     """Required library interfaces are absent; no cloud request was attempted."""
+
+
+class ResponseCapture:
+    """Capture exactly one read's response, never a previous request's header."""
+
+    def __init__(self, client):
+        self.client = client
+        self.response = None
+
+    async def send_read(self, identifier, command):
+        self.response = None
+        self.response = await self.client.send_read(identifier, command)
+        return self.response
 
 
 def now():
@@ -139,7 +155,8 @@ def finish_report(report):
         report["optional_probe"] = {
             "query_variant": report["mode"], "query": middle["query"],
             "status": status,
-            "observation": ("decoded" if status == "ok" else "skipped" if
+            "observation": ({"appliance_info": "metadata_received", "capabilities": "capabilities_received"}
+                            .get(middle["query"], "decoded") if status == "ok" else "skipped" if
                             status.startswith("skipped") or status == "not_run"
                             else "no_decoded_reply"),
         }
@@ -181,6 +198,27 @@ async def read_group4_once(client, identifier, command, expected, raw_measuremen
     return result
 
 
+async def read_metadata_once(client, identifier, command, expected, declarations,
+                             helpers, stage, query):
+    """Read declarations/metadata without treating them as physical readings."""
+    started_at = now()
+    try:
+        response = await asyncio.wait_for(client.send_read(identifier, command), REQUEST_SECONDS)
+        if type(response) is not expected:
+            result = {"status": "no_reply" if response is None else "unexpected_response", "values": {}}
+        else:
+            result = {"status": "ok", "values": {}, "payload_length": response.payload_length}
+            if type(response.id) is int:
+                result["response_id"] = response.id
+            if query == "capabilities":
+                result["capabilities"] = declarations(response)
+    except Exception as exc:
+        result = helpers.safe_error(exc, stage)
+    result.update(started_at=started_at, finished_at=now(), data_kind=(
+        "appliance_metadata" if query == "appliance_info" else "capability_declarations"))
+    return result
+
+
 async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None):
     if mode not in MODES:
         raise ValueError("Unsupported probe mode")
@@ -203,11 +241,14 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
     active_index = None
     variant_command = None
     raw_measurements = None
+    declaration_reader = None
+    metadata_response_type = None
     try:
         descriptor = acquire_lock(config_dir)
         stage = "dependencies"
         helpers = load_helpers() if helpers is None else helpers
         ac, report["library_versions"] = library_preflight()
+        from cloud_new_transport import response_metadata
         if mode in COMPARISON_VARIANTS:
             from cloud_new_transport import KnownReadCommand, raw_group4_measurements
             variant_command = KnownReadCommand(mode)
@@ -224,6 +265,15 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                 middle["measurement_validation"] = "not_performed"
             if middle["query"] == "group4":
                 middle["units"] = "unverified"
+            if middle["query"] in ("appliance_info", "capabilities"):
+                from cloud_new_transport import (
+                    ApplianceInfoResponse, CapabilitiesDeclarationResponse, capability_declarations,
+                )
+                metadata_response_type = (ApplianceInfoResponse if middle["query"] == "appliance_info"
+                                          else CapabilitiesDeclarationResponse)
+                declaration_reader = capability_declarations
+                middle["data_kind"] = ("appliance_metadata" if middle["query"] == "appliance_info"
+                                       else "capability_declarations")
         if client_factory is None:
             from cloud_new_transport import NewCloudClient
             client_factory = NewCloudClient
@@ -260,15 +310,23 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                 group = query == "group1"
                 command = variant_command if step in COMPARISON_VARIANTS else (
                     ac.GetGroupDataCommand(1) if group else ac.GetStateCommand())
+                capture = ResponseCapture(client)
                 if query == "group4":
                     result = await read_group4_once(
-                        client, identifier, command, ac.Group4Response, raw_measurements, helpers, step)
+                        capture, identifier, command, ac.Group4Response, raw_measurements, helpers, step)
+                elif query in ("appliance_info", "capabilities"):
+                    result = await read_metadata_once(
+                        capture, identifier, command, metadata_response_type, declaration_reader, helpers, step, query)
                 else:
                     result = await helpers.read_once(
-                        client, identifier, command,
+                        capture, identifier, command,
                         ac.Group1Response if group else ac.StateResponse,
                         helpers.GROUP1_FIELDS if group else helpers.STATE_FIELDS,
                         REQUEST_SECONDS, step)
+                if result["status"] == "ok":
+                    metadata = response_metadata(capture.response)
+                    if metadata:
+                        result["response_metadata"] = metadata
                 report["results"][index].update(result)
                 if group:
                     report["results"][index]["measurement_validation"] = "not_performed"

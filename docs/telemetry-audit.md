@@ -211,16 +211,18 @@ as loaded with a fresh state report. The tests sent no device-setting commands.
 After the final restoration, ordinary HA reports continued advancing and the
 observed post-test log window contained no new Midea errors.
 
-### Cross-implementation comparison and next bounded variants
+### Cross-implementation comparison: eight additional live runs
 
 Comparing a second integration only adds evidence when its actual query or
 interpretation differs. The installed `msmart-ng 2026.11.1` command file is
 identical to its current upstream revision `e92efc5`; upgrading that library
 does not change the long group-1 query used in the six runs above.
 
-The following four explicit read variants are prepared for comparison through
-the same `/new` relay, between default C0 controls. They have not yet been run
-on the appliance through the new comparison action:
+The following four explicit read variants were installed from revision
+`bfd3ef56f86c53adfd2525fc8298fea62d5c5577` and each tested twice through the
+same `/new` relay, between default C0 controls. The second pass used a
+different variant order. The eight trials ran on 2026-12-01 between
+11:11:59 and 11:16:14 UTC (12:11:59–12:16:14 Europe/Warsaw):
 
 | Variant | Query body, including CRC | Complete AA frame | Purpose |
 | --- | --- | --- | --- |
@@ -228,6 +230,30 @@ on the appliance through the new comparison action:
 | `group1_compact` | 7 bytes, `41 21 01 41 00 01 3C` | 18 bytes | Compare the compact service query with the long group-1 format |
 | `group4_lua` | 22 bytes, starting `41 21 01 44` | 33 bytes | Test the vendor's power/energy group through the new relay |
 | `group4_compact` | 7 bytes, `41 21 01 44 00 01 09` | 18 bytes | Compare the compact power/energy query |
+
+| Variant | Middle-query result | Surrounding C0 controls |
+| --- | --- | --- |
+| `state_lua` | 2/2 successful C0, 19-byte payload; decoded values matched both controls in each trial | 4/4 successful |
+| `group1_compact` | 0/2; both cloud `3176` | 4/4 successful |
+| `group4_lua` | 0/2; both cloud `3176` | 4/4 successful |
+| `group4_compact` | 0/2; both cloud `3176` | 4/4 successful |
+
+The eight worker sequences made **24 diagnostic queries: 18/18 C0 successful
+and 0/6 C1 successful**. These counts exclude the production integration's
+setup reads and ordinary polls. Each failed C1 completed in 9.550–9.555 seconds. No `3106`
+occurred in these trial reports. Every trial had a successful C0 before and
+after its optional read, and the production integration was reloaded and
+verified after each trial. The complete Core log window from 11:11:50 to
+11:17:45 UTC contained no Midea records (both pagination pages were read).
+Ordinary HA reports were still advancing at 11:19:51 UTC.
+
+These observations distinguish the missing C1 reply from the session-loss
+failure in the earlier long controls. They do not identify whether the cloud
+relay, Wi-Fi module or appliance firmware withholds that reply, and do not
+prove that the physical appliance lacks the corresponding sensors. No new
+compressor-frequency, coil-temperature, internal-power or internal-energy
+measurement was obtained. Repeating these same formats again would not
+resolve that remaining uncertainty.
 
 The compact layout is independently present in
 [midea-local](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/devices/ac/message.py),
@@ -253,8 +279,44 @@ has another padded layout and a UART-specific execution path; its success on
 that interface does not prove cloud-relay support. Homebridge gates the BB
 subprotocol on detection and excludes a B1 error-code tag that can affect the
 display on some models. These do not justify a broad scan under a read-only
-constraint. The comparison action accepts only the four named variants, never
+constraint. The comparison action accepts only explicitly named variants, never
 arbitrary command bytes or control parameters.
+
+### Next prepared probes: protocol metadata and vendor capabilities
+
+The next diagnostic revision adds three bounded read variants. **They have
+not yet been installed or run on the appliance at the time of this audit
+update.** They keep the same default C0 → one optional read → default C0
+sequence and do not change appliance settings or automatically retry.
+
+The upstream
+[appliance-information query](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/message.py)
+uses header message type `0xA0`, version byte 0 and a body of 19 zero bytes.
+[Device initialization](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/device.py)
+reads the response's version byte before building subsequent AC queries.
+Existing msmart C0 objects discard the AA header, so the recorded 19-byte
+payloads cannot recover that byte. The new diagnostic retains only validated
+header metadata, and the A0 result does not expose its potentially identifying
+body. A version observed in a C0 response is labeled as that observation,
+not automatically treated as an appliance-wide or LAN V2/V3 version.
+
+The archived Lua's exact B5 `all_first_frame` and `all_second_frame` differ
+from the previously tested msmart capability query. Their fixed AA version
+byte is 3. That fact applies to those two specific query layouts and does not
+justify changing C1 to version 3 or scanning version values. Lua's JSON
+`version = 23` is a script constant, not a measured firmware version.
+
+An explicitly present B5 property `0x0216` may declare energy support and
+encoding. It is an enum, not simply a boolean. The source decoder interprets
+values 2/3/4/5 as energy-statistics support and 2/3 as BCD. That declaration,
+if returned, would help choose a later targeted query; it would not itself
+be a power reading or validate the unit/scaling of a group-4 result. Missing
+properties remain absent, rather than becoming false or zero by default.
+
+The current HA model label is a static integration description, not a detected
+hardware model. The saved Lua source has no measured subtype, firmware or
+LAN-discovery result. Those missing metadata must not be filled from a similar
+model or from the presence of a branch in a multi-model vendor script.
 
 ## Primary comparison sources
 

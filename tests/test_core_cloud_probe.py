@@ -17,6 +17,7 @@ from msmart.device.AC import command as ac
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
+import cloud_new_transport as transport
 from cloud_new_transport import KnownReadCommand, NewCloudError
 
 spec = importlib.util.spec_from_file_location("core_cloud_probe", TOOLS / "core-cloud-probe.py")
@@ -24,7 +25,7 @@ worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 
 
-def response(group=False):
+def response(group=False, protocol_version=0):
     body = bytearray(19)
     if group == 4:
         body[0], body[3] = 0xC1, 0x44
@@ -38,10 +39,23 @@ def response(group=False):
     else:
         body[0], body[1], body[2], body[3] = 0xC0, 1, (4 << 5) | 8, 102
         body[11], body[12] = 100, 60
-    frame = bytes([0xAA, 11 + len(body), 0xAC, 0, 0, 0, 0, 0, 0, 3])
+    frame = bytes([0xAA, 11 + len(body), 0xAC, 0, 0, 0, 0, 0, protocol_version, 3])
     frame += body + bytes([crc8.calculate(body)])
     frame += bytes([(-sum(frame[1:])) & 255])
-    return ac.Response.construct(frame)
+    return transport._decode_response(frame)
+
+
+def metadata_response(query, protocol_version=0, energy_enum=1):
+    if query == 'appliance_info':
+        body = b'PRIVATE-SERIAL-DO-NOT-REPORT'
+        frame = bytes([0xAA, 10 + len(body), 0xAC, 0, 0, 0, 0, 0, protocol_version, 0xA0]) + body
+        frame += bytes([(-sum(frame[1:])) & 255])
+        return transport._decode_response(frame, expected_variant='appliance_info')
+    body = bytes([0xB5, 1, 0x16, 0x02, 1, energy_enum, 0, 1])
+    frame = bytes([0xAA, 11 + len(body), 0xAC, 0, 0, 0, 0, 0, protocol_version, 3])
+    frame += body + bytes([crc8.calculate(body)])
+    frame += bytes([(-sum(frame[1:])) & 255])
+    return transport._decode_response(frame)
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -110,7 +124,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["results"][1]["measurement_validation"], "not_performed")
 
     async def test_comparison_modes_have_default_controls_and_one_allowlisted_middle(self):
-        for variant, query in worker.COMPARISON_VARIANTS.items():
+        for variant in ('state_lua', 'group1_compact', 'group4_lua', 'group4_compact'):
+            query = worker.COMPARISON_VARIANTS[variant]
             with self.subTest(variant=variant):
                 self.client.send_read.reset_mock()
                 middle = response(4 if query == 'group4' else query == 'group1')
@@ -188,6 +203,64 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['middle_status'], 'unexpected_response')
         self.assertEqual(report['results'][1]['values'], {})
         self.assertEqual(report['results'][1]['units'], 'unverified')
+
+    async def test_metadata_variants_report_declarations_separately_from_physical_values(self):
+        for variant in ('appliance_info', 'capabilities_lua_first', 'capabilities_lua_second'):
+            query = worker.COMPARISON_VARIANTS[variant]
+            with self.subTest(variant=variant):
+                self.client.send_read.reset_mock()
+                middle = metadata_response(query, protocol_version=2)
+                self.client.send_read.side_effect = [response(protocol_version=1), middle, response(protocol_version=3)]
+                report, sleep = await self.execute(variant)
+                commands = [call.args[1] for call in self.client.send_read.await_args_list]
+                self.assertEqual([type(command) for command in commands],
+                                 [ac.GetStateCommand, KnownReadCommand, ac.GetStateCommand])
+                self.assertEqual(commands[1].variant, variant)
+                self.assertEqual(report['state_reads'], {'planned': 2, 'attempted': 2, 'successful': 2})
+                self.assertEqual(report['transport_controls']['status'], 'controls_passed')
+                self.assertEqual(report['middle_status'], 'ok')
+                self.assertEqual(report['results'][1]['values'], {})
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
+                self.assertEqual([row['response_metadata']['protocol_version'] for row in report['results']], [1, 2, 3])
+                result = report['results'][1]
+                self.assertEqual(result['payload_length'], middle.payload_length)
+                self.assertNotIn('measurement_validation', result)
+                self.assertNotIn('units', result)
+                self.assertNotIn('PRIVATE-SERIAL', json.dumps(report))
+                if query == 'appliance_info':
+                    self.assertEqual(result['data_kind'], 'appliance_metadata')
+                    self.assertEqual(report['comparison_observation'], 'metadata_received')
+                    self.assertNotIn('response_id', result)
+                    self.assertNotIn('capabilities', result)
+                else:
+                    self.assertEqual(result['data_kind'], 'capability_declarations')
+                    self.assertEqual(report['comparison_observation'], 'capabilities_received')
+                    self.assertEqual(result['response_id'], 0xB5)
+                    self.assertIn(0x0216, result['capabilities']['capability_ids'])
+                    self.assertEqual(result['capabilities']['raw_enums']['0x0216'], 1)
+
+    async def test_failed_middle_cannot_inherit_a_previous_header(self):
+        self.client.send_read.side_effect = [response(protocol_version=6), NewCloudError(
+            'cloud_error', stage='request', cloud_error_code=3176), response(protocol_version=9)]
+        report, _ = await self.execute('capabilities_lua_first')
+        self.assertEqual(report['status'], 'completed')
+        self.assertEqual(report['results'][0]['response_metadata']['protocol_version'], 6)
+        self.assertNotIn('response_metadata', report['results'][1])
+        self.assertEqual(report['results'][1]['values'], {})
+        self.assertEqual(report['results'][2]['response_metadata']['protocol_version'], 9)
+        self.assertEqual(report['comparison_observation'], 'no_decoded_reply')
+
+    async def test_unexpected_and_skipped_metadata_reads_have_no_header(self):
+        self.client.send_read.side_effect = [response(protocol_version=1), response(protocol_version=2), response(protocol_version=3)]
+        report, _ = await self.execute('appliance_info')
+        self.assertEqual(report['middle_status'], 'unexpected_response')
+        self.assertNotIn('response_metadata', report['results'][1])
+        self.client.send_read.side_effect = [None, response(protocol_version=4)]
+        report, _ = await self.execute('capabilities_lua_second')
+        self.assertNotIn('response_metadata', report['results'][0])
+        self.assertEqual(report['middle_status'], 'skipped_initial_control_failed')
+        self.assertNotIn('response_metadata', report['results'][1])
+        self.assertEqual(report['results'][2]['response_metadata']['protocol_version'], 4)
 
     async def test_auth_failure_stops_remaining_queries_without_relogin(self):
         for code in (3106, 3144, 7610, 65027):
