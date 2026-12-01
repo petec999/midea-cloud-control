@@ -25,6 +25,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(payload_from_line(a.hex()), a)
         self.assertEqual(payload_from_line('DEBUG C0_RESEARCH payload='+a.hex()), a)
         self.assertIsNone(payload_from_line('DEBUG C0_RESEARCH payload=c100'))
+        self.assertIsNone(payload_from_line('DEBUG C0_RESEARCH payload=c01'))
 
     def test_do_not_mix_lengths(self):
         a = bytes([0xc0] + [0]*18)
