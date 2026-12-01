@@ -1,0 +1,23 @@
+# Optional Home Assistant package example — NOT automatically installed.
+# Real ZAMEL LEW-01 dedicated meter, not a compressor-frequency sensor.
+# Calibrated ONLY to observed Q18/0: standby ~5.5–6.3 W,
+# operating input 640–1274 W. Does not detect defrost reliably.
+#
+# Package loading must be enabled/verified before placing this file in /config.
+# Never add a second conflicting homeassistant:packages key.
+template:
+  - binary_sensor:
+      - name: "Airwell Jaśminowa — prawdopodobna praca sprężarki"
+        unique_id: airwell_jasminowa_compressor_power_inferred
+        icon: mdi:engine
+        availability: >-
+          {{ has_value('sensor.zamel_lew_01_electricity_meter_power_active_phase_1') }}
+        state: >-
+          {% set p = states('sensor.zamel_lew_01_electricity_meter_power_active_phase_1') | float(-1) %}
+          {{ p > 200 }}
+        delay_on: "00:01:00"
+        delay_off: "00:02:00"
+        attributes:
+          method: "ZAMEL total AC input > 200 W for 60 s; off after 120 s"
+          meaning: "Likely compressor/refrigeration input; inferred, not actual compressor sensor"
+          accuracy_note: "Defrost, other high loads, and transitions not validated"
