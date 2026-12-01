@@ -13,7 +13,7 @@ from typing import Any
 
 import aiohttp
 from midealocal.cloud import SUPPORTED_CLOUDS, get_midea_cloud
-from msmart.device.AC.command import GetStateCommand, Response, SetStateCommand, StateResponse, ToggleDisplayCommand
+from msmart.device.AC.command import GetGroupDataCommand, GetStateCommand, Group1Response, Response, SetStateCommand, StateResponse, ToggleDisplayCommand
 
 from .protocol import transparent_send
 
@@ -121,6 +121,43 @@ class MideaCloudClient:
     async def query(self, appliance_id: int) -> StateResponse:
         async with self._lock:
             return await self._query_locked(appliance_id)
+
+    async def diagnostic_read(self, appliance_id: int, mode: str = "state") -> dict[str, Any]:
+        """Run an allowlisted read using this integration's existing cloud session.
+
+        Do not construct another cloud client or log in separately. The same lock
+        serializes reads with polling and actuator commands. No payload, IDs or
+        account details are returned through the HA service response.
+        """
+        if mode not in ("state", "group1"):
+            raise ValueError("Unsupported diagnostic mode")
+        async with self._lock:
+            if mode == "state":
+                response = await self._query_locked(appliance_id)
+                return {
+                    "status": "ok",
+                    "mode": "state",
+                    "session": "integration_shared",
+                    "values": {
+                        "power_on": getattr(response, "power_on", None),
+                        "operational_mode": getattr(response, "operational_mode", None),
+                        "target_temperature": getattr(response, "target_temperature", None),
+                        "indoor_temperature": getattr(response, "indoor_temperature", None),
+                        "outdoor_temperature": getattr(response, "outdoor_temperature", None),
+                        "fan_speed": getattr(response, "fan_speed", None),
+                        "error_code": getattr(response, "error_code", None),
+                    },
+                }
+            response = await self._send(appliance_id, GetGroupDataCommand(1))
+            if not isinstance(response, Group1Response):
+                raise CloudError("Group1 returned no matching decoded response")
+            # Deliberately do not infer units or expose raw frames.
+            return {
+                "status": "ok",
+                "mode": "group1",
+                "session": "integration_shared",
+                "response_type": "Group1Response",
+            }
 
     async def _confirm_locked(self, appliance_id: int, expected: dict[str, Any]) -> StateResponse:
         """Allow the cloud/device state to settle; repeat reads only."""
