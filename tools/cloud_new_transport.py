@@ -2,8 +2,9 @@
 
 Protocol reference: https://github.com/veghadam/midea-cloud-cli/blob/
 4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py
-Only the cloud framing/crypto is adapted; decoding uses msmart-ng. Device reads
-are restricted to the existing msmart queries and four fixed query layouts.
+Only the cloud framing/crypto is adapted; measurements use msmart-ng decoding,
+while metadata and capability declarations use narrow parsers. Device reads
+are restricted to the existing msmart queries and seven fixed query layouts.
 No device-control API is implemented. No request is automatically retried.
 
 The protocol reference is distributed under the following license:
@@ -83,12 +84,27 @@ _MAX_ENVELOPE_BYTES = 4096
 # 3a44bc5c6a67e26d64690ffed3fb421830eaf336, devices/ac/message.py,
 # MessageGroupDataQuery; independently matched by wuwentao/midea-lan commit
 # 3d968ab1351e13b3efe5974baf5b30799ad4ea06 and TestGroupOneQuery.
-# Tuple entries are (fixed prefix, complete body length including CRC).
+# Appliance-info read: midea-local at the same pinned revision,
+# midealocal/message.py, MessageQueryAppliance. It has only the outer checksum.
+# B5 layouts: the reviewed private archive's all_first_frame/all_second_frame.
+# Their explicit PV=3 belongs to those two queries, not to the C1 variants.
+# Tuple entries: prefix, body length, PV, message type, body CRC, source shape.
 _KNOWN_READ_LAYOUTS = MappingProxyType({
-    "state_lua": (bytes.fromhex("418100ff"), 22),
-    "group1_compact": (bytes.fromhex("412101410001"), 7),
-    "group4_lua": (bytes.fromhex("41210144"), 22),
-    "group4_compact": (bytes.fromhex("412101440001"), 7),
+    "state_lua": (bytes.fromhex("418100ff"), 22, 0, 3, True, "lua_body_22"),
+    "group1_compact": (bytes.fromhex("412101410001"), 7, 0, 3, True, "compact_body_7"),
+    "group4_lua": (bytes.fromhex("41210144"), 22, 0, 3, True, "lua_body_22"),
+    "group4_compact": (bytes.fromhex("412101440001"), 7, 0, 3, True, "compact_body_7"),
+    "appliance_info": (b"", 19, 0, 0xA0, False, "appliance_info_body_19"),
+    "capabilities_lua_first": (bytes.fromhex("b50100"), 4, 3, 3, True, "lua_b5_first"),
+    "capabilities_lua_second": (bytes.fromhex("b5010101"), 5, 3, 3, True, "lua_b5_second"),
+})
+
+# Only one-byte capability enums explicitly decoded by the pinned AC sources.
+# Unknown IDs are structurally checked, then discarded without logging.
+# Unknown values of known enums remain raw, without an inferred support flag.
+_CAPABILITY_ENUM_IDS = frozenset({
+    0x0210, 0x0212, 0x0213, 0x0214, 0x0215, 0x0216, 0x0217,
+    0x0219, 0x021A, 0x021E, 0x021F, 0x0222, 0x0224,
 })
 
 
@@ -118,7 +134,7 @@ class KnownReadCommand:
 
     @property
     def source_shape(self):
-        return "lua_body_22" if _KNOWN_READ_LAYOUTS[self.variant][1] == 22 else "compact_body_7"
+        return _KNOWN_READ_LAYOUTS[self.variant][5]
 
     @property
     def request_length(self):
@@ -144,16 +160,129 @@ def _known_read_frame(variant):
     # object.__setattr__. No caller byte strings, properties or encoders are used.
     if type(variant) is not str or variant not in _KNOWN_READ_LAYOUTS:
         raise NewCloudError("read_not_allowed", stage="read_guard")
-    prefix, body_length = _KNOWN_READ_LAYOUTS[variant]
+    prefix, body_length, pv, message_type, body_crc, _ = _KNOWN_READ_LAYOUTS[variant]
     body = bytearray(body_length)
     body[:len(prefix)] = prefix
     if body_length == 22:
         body[-2] = 1 + secrets.randbelow(254)
-    body[-1] = _query_crc8(body[:-1])
-    packet = bytearray([0xAA, 10 + body_length, 0xAC, 0, 0, 0, 0, 0, 0, 3])
+    if body_crc:
+        body[-1] = _query_crc8(body[:-1])
+    packet = bytearray([0xAA, 10 + body_length, 0xAC, 0, 0, 0, 0, 0, pv, message_type])
     packet.extend(body)
     packet.append((-sum(packet[1:])) & 0xFF)
     return bytes(packet)
+
+
+@dataclass(frozen=True, slots=True)
+class _AAResponseMetadata:
+    protocol_version: int
+    message_type: int
+    frame_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class ApplianceInfoResponse:
+    """Validated appliance-info header; never retain its identifying body."""
+
+    _cloud_read_metadata: _AAResponseMetadata
+    payload_length: int
+
+    @property
+    def id(self):
+        return None  # The A0 frame type is not an AC payload response ID.
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilitiesDeclarationResponse:
+    """Explicit B5 declarations, without raw bodies or assumed defaults."""
+
+    _cloud_read_metadata: _AAResponseMetadata
+    payload_length: int
+    _capability_ids: tuple[int, ...]
+    _raw_enums: tuple[tuple[int, int], ...]
+    _additional_capabilities: bool | None
+
+    @property
+    def id(self):
+        return 0xB5
+
+
+def response_metadata(response):
+    """Return a fresh safe dictionary belonging to this verified response only."""
+    metadata = getattr(response, "_cloud_read_metadata", None)
+    if type(metadata) is not _AAResponseMetadata:
+        return {}
+    return {
+        "protocol_version": metadata.protocol_version,
+        "message_type": metadata.message_type,
+        "frame_length": metadata.frame_length,
+    }
+
+
+def capability_declarations(response):
+    """Report declarations; none of these fields are physical measurements.
+
+    The energy enum/sets and operating-mode sets match msmart-ng 2026.11.1
+    and the pinned AC sources above. Unknown enum values stay raw and do not
+    become a confident assertion that a capability is unsupported.
+    """
+    if type(response) is not CapabilitiesDeclarationResponse:
+        raise ValueError("Expected validated capability declarations")
+    enums = dict(response._raw_enums)
+    support = {}
+    energy = enums.get(0x0216)
+    if energy is not None and 0 <= energy <= 5:
+        support.update({
+            "energy_stats": energy in (2, 3, 4, 5),
+            "energy_setting": energy in (3, 5),
+            "energy_bcd": energy in (2, 3),
+        })
+    modes = enums.get(0x0214)
+    if modes is not None and 0 <= modes <= 15:
+        support.update({
+            "heat_mode": modes in (1, 2, 4, 6, 7, 9, 10, 11, 12, 13),
+            "cool_mode": modes in (0, 1, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 15),
+            "dry_mode": modes in (0, 1, 5, 6, 9, 11, 13, 14, 15),
+            "auto_mode": modes in (0, 1, 2, 7, 8, 9, 13, 14),
+        })
+    return {
+        "capability_ids": list(response._capability_ids),
+        "raw_enums": {f"0x{tag:04x}": value for tag, value in response._raw_enums},
+        "declared_support": support,
+        "additional_capabilities": response._additional_capabilities,
+    }
+
+
+def _decode_capability_declarations(payload, metadata):
+    # Validate every declared TLV before publishing any partial interpretation.
+    # A bad count, duplicate tag or truncated value is not proof of support.
+    if len(payload) < 2 or payload[0] != 0xB5:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    position, seen, ids, enums = 2, set(), [], []
+    for _ in range(payload[1]):
+        if position + 3 > len(payload):
+            raise NewCloudError("invalid_frame", stage="protocol")
+        tag = int.from_bytes(payload[position:position + 2], "little")
+        size = payload[position + 2]
+        position += 3
+        if tag in seen or position + size > len(payload):
+            raise NewCloudError("invalid_frame", stage="protocol")
+        seen.add(tag)
+        if tag in _CAPABILITY_ENUM_IDS:
+            # A present, empty/extended known enum has ambiguous semantics.
+            if size != 1:
+                raise NewCloudError("invalid_frame", stage="protocol")
+            ids.append(tag)
+            enums.append((tag, payload[position]))
+        position += size
+    # With CRC already removed, known forms have no trailer, message ID only,
+    # or [additional-capabilities flag, message ID]. Do not guess beyond them.
+    trailing = len(payload) - position
+    if trailing > 2:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    additional = bool(payload[position]) if trailing == 2 else None
+    return CapabilitiesDeclarationResponse(
+        metadata, len(payload), tuple(ids), tuple(enums), additional)
 
 
 def raw_group4_measurements(response):
@@ -263,20 +392,31 @@ def _unwrap_m0(data):
     if int.from_bytes(data[4:6], "little") != len(data):
         raise NewCloudError("invalid_envelope", stage="envelope")
     # Flags 0 mean no inner authentication or encryption. The AC frame below
-    # is still checked using its checksum and payload CRC by msmart-ng.
+    # is still validated below according to its response family's checksums.
     return data[40:-16]
 
 
-def _decode_response(data):
+def _decode_response(data, *, expected_variant=None):
     """Validate frame boundaries omitted by msmart Frame.validate, then decode."""
-    if len(data) < 13 or data[0] != 0xAA:
+    if len(data) < 12 or data[0] != 0xAA:
         raise NewCloudError("invalid_frame", stage="protocol")
     length = data[1] + 1
     # Legacy relays can zero-pad an inner AA frame. Permit only that documented
     # padding; truncated frames and trailing nonzero data remain invalid.
-    if length < 13 or length > len(data) or any(data[length:]):
+    if length < 12 or length > len(data) or any(data[length:]):
         raise NewCloudError("invalid_frame", stage="protocol")
     data = data[:length]
+    if data[2] != 0xAC or sum(data[1:]) & 255:
+        raise NewCloudError("invalid_frame", stage="protocol")
+    metadata = _AAResponseMetadata(data[8], data[9], len(data))
+    if expected_variant == "appliance_info":
+        if data[9] != 0xA0:
+            raise NewCloudError("invalid_frame", stage="protocol")
+        # A0 has no AC payload CRC. Its body can identify the appliance and is
+        # deliberately discarded, including any apparent subtype/serial/MAC.
+        return ApplianceInfoResponse(metadata, len(data) - 11)
+    if data[9] == 0xA0 or len(data) < 13:
+        raise NewCloudError("invalid_frame", stage="protocol")
     payload_length = len(data) - 12
     if data[10] == 0xC0 and payload_length < 17:
         raise NewCloudError("invalid_frame", stage="protocol")
@@ -284,15 +424,28 @@ def _decode_response(data):
                             (data[13] & 15 == 1 and payload_length < 15) or
                             (data[13] & 15 == 4 and payload_length < 19)):
         raise NewCloudError("invalid_frame", stage="protocol")
+    if data[10] == 0xB5:
+        if data[9] != 3:
+            raise NewCloudError("invalid_frame", stage="protocol")
+        # Match the existing decoder's documented CRC/checksum alternatives,
+        # but never its permissive TLV handling or logging of unknown values.
+        payload = data[10:-2]
+        if data[-2] not in (_query_crc8(payload), (-sum(payload)) & 255):
+            raise NewCloudError("decode_error", stage="protocol")
+        return _decode_capability_declarations(payload, metadata)
     try:
-        return ac.Response.construct(data)
+        response = ac.Response.construct(data)
     except Exception:
         # Library exceptions can include the complete frame; never propagate.
         raise NewCloudError("decode_error", stage="protocol") from None
+    # Metadata is attached only after all frame and payload validation passes.
+    # It lives on this response, never on a client-wide "last response" slot.
+    response._cloud_read_metadata = metadata
+    return response
 
 
 class NewCloudClient:
-    """One fixed-region session with allowlisted C0, group-1 and group-4 reads."""
+    """One fixed-region session with allowlisted status/metadata reads."""
 
     def __init__(self, account, password, cloud_name="NetHome Plus",
                  region="global", timeout=20):
@@ -450,8 +603,12 @@ class NewCloudClient:
         if self._appliances[aid]["type"] != 0xAC:
             raise NewCloudError("unsupported_appliance", stage="read_guard")
         frame = _known_read_frame(variant) if variant is not None else query.tobytes()
-        if frame[9] != 3 or frame[10] != 0x41:
+        if variant is None and (frame[9] != 3 or frame[10] != 0x41):
             raise NewCloudError("read_not_allowed", stage="read_guard")
+        if variant is not None:
+            layout = _KNOWN_READ_LAYOUTS[variant]
+            if frame[8] != layout[2] or frame[9] != layout[3]:
+                raise NewCloudError("read_not_allowed", stage="read_guard")
         self._message_id = (self._message_id + 1) & 0xFFFFFFFF
         order = _encrypt_text(_signed_csv(_wrap_m0(frame, aid, self._message_id)),
                               self._key, self._iv)
@@ -468,4 +625,4 @@ class NewCloudClient:
             data = _parse_signed_csv(_decrypt_text(reply, self._key, self._iv))
         except Exception:
             raise NewCloudError("decode_error", stage="envelope") from None
-        return _decode_response(_unwrap_m0(data))
+        return _decode_response(_unwrap_m0(data), expected_variant=variant)

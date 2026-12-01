@@ -245,10 +245,11 @@ and mode mapping are not used.
 
 For installations where the assistant can call HA actions but cannot execute
 terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
-fixed `shell_command` actions and one comparison action with four fixed
+`shell_command` actions and one comparison action with seven fixed
 read variants. Run the installer from the HA terminal using the full revision
 containing the worker. Running a newer pinned revision upgrades an unchanged
-managed installation, including the original three-action layout:
+managed installation, including the original three-action layout and the
+first four-action comparison layout:
 
 ```bash
 python3 tools/install-ha-probe-actions.py --revision FULL_COMMIT_SHA
@@ -287,11 +288,19 @@ data:
 | `group1_compact` | The compact service-group query used by midea-local/midealan |
 | `group4_lua` | The vendor Lua's power/energy group query |
 | `group4_compact` | The compact power/energy group query used by midea-local/Homebridge |
+| `appliance_info` | The upstream appliance-information query; retains only validated AA header metadata |
+| `capabilities_lua_first` | The vendor Lua's exact first capability query |
+| `capabilities_lua_second` | The vendor Lua's exact second capability query |
 
 These are separate short trials with 2-second gaps. Group-4 results retain raw
 measurement values with unverified units; they are not validated watts, kWh or
-COP inputs. See the [audit](docs/telemetry-audit.md) for the source comparison
-and the difference between previous live results and prepared variants.
+COP inputs. Appliance information and capability declarations are metadata,
+not measurements. The two fixed Lua capability frames use the version byte
+found in those exact frames; this does not change the version of C0 or C1
+queries. A reported energy-capability enum is preserved as a declaration,
+without claiming that a power or energy measurement has been obtained.
+See the [audit](docs/telemetry-audit.md) for completed live comparisons and the
+separate, newly prepared metadata probes.
 
 No action accepts command text or device-control arguments. The comparison
 template and worker both restrict the variant to this fixed list. They return a
@@ -302,8 +311,9 @@ checks its actual installed libraries and the selected local config entry
 before it logs in. It does not change appliance settings.
 
 The long control is useful for detecting failures that occur even without a
-service-group request. For short trials, first request a fresh HA entity
-update, then start the probe promptly. A separate diagnostic login may
+service-group request. For short trials, first establish a fresh production
+session with a Midea config-entry reload and verify its initial state, then
+start the probe promptly. A separate diagnostic login may
 invalidate the production cloud session. The operator should restore the
 Midea config entry's runtime connection after each trial and verify a fresh
 read; changing polling preferences is unnecessary. Only trials with valid

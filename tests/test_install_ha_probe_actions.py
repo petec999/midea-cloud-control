@@ -99,6 +99,10 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(template.render(variant=value), 'invalid_variant')
         self.assertEqual(template.render(), 'invalid_variant')
+        self.assertEqual(set(installer.COMPARE_VARIANTS), {
+            'state_lua', 'group1_compact', 'group4_lua', 'group4_compact',
+            'appliance_info', 'capabilities_lua_first', 'capabilities_lua_second',
+        })
 
     def test_exact_legacy_blocks_upgrade_in_supported_locations(self):
         for root, indent in ((True, ''), (False, '  ')):
@@ -139,11 +143,11 @@ class InstallerTests(unittest.TestCase):
         self.assert_error('command_conflict', installer.plan_configuration, self.base)
 
     def test_existing_install_upgrade_updates_manifest_and_rolls_back_failed_reload(self):
-        for fail_reload in (False, True):
-            with self.subTest(fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
+        for old_schema, fail_reload in ((1, False), (1, True), (2, False), (2, True)):
+            with self.subTest(old_schema=old_schema, fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
                 main = base / 'configuration.yaml'
-                old_config = '# keep original\n' + installer.render_block(root=True, legacy=True)
+                old_config = '# keep original\n' + installer.render_block(root=True, legacy=old_schema == 1, pr7=old_schema == 2)
                 main.write_text(old_config)
                 directory = base / 'midea-diagnostics' / 'core-actions'
                 directory.mkdir(parents=True, mode=0o700)
@@ -154,10 +158,14 @@ class InstallerTests(unittest.TestCase):
                 manifest = {'owner': installer.OWNER, 'revision': 'a' * 40,
                             'configuration': 'configuration.yaml',
                             'files': {name: installer.sha256(data) for name, data in old_sources.items()}}
+                if old_schema == 2:
+                    manifest.update(action_schema_version=2, commands=list(installer.COMMANDS))
                 old_manifest = json.dumps(manifest).encode()
                 (directory / installer.MANIFEST).write_bytes(old_manifest)
                 api = Mock()
                 previous = {'reload', 'haierpi_adaptive_logs'} | set(installer.LEGACY_COMMANDS)
+                if old_schema == 2:
+                    previous.add(installer.COMPARE_NAME)
                 api.commands.side_effect = [previous, previous if fail_reload else previous | {installer.COMPARE_NAME}]
                 if fail_reload:
                     api.reload.side_effect = [installer.InstallError('api_unreachable'), None]
@@ -178,8 +186,9 @@ class InstallerTests(unittest.TestCase):
                 else:
                     updated = json.loads((directory / installer.MANIFEST).read_bytes())
                     self.assertEqual(updated['revision'], 'b' * 40)
-                    self.assertEqual(updated['action_schema_version'], 2)
+                    self.assertEqual(updated['action_schema_version'], 3)
                     self.assertEqual(updated['commands'], list(installer.COMMANDS))
+                    self.assertEqual(updated['compare_variants'], list(installer.COMPARE_VARIANTS))
                     self.assertEqual(main.read_text(), '# keep original\n' + installer.render_block(root=True))
                     for name, data in new_sources.items():
                         self.assertEqual((directory / name).read_bytes(), data)
@@ -193,6 +202,29 @@ class InstallerTests(unittest.TestCase):
             self.assert_error('command_conflict', installer.run,
                               SimpleNamespace(ha_config=str(self.base), revision='a' * 40))
         download.assert_not_called()
+
+    def test_exact_pr7_blocks_upgrade_in_inline_include_and_directory_layouts(self):
+        inline = 'shell_command:\n  old: "keep"\n' + installer.render_block('  ', pr7=True)
+        self.main.write_text(inline)
+        self.assertEqual(installer.plan_configuration(self.base), (
+            self.main, ('shell_command:\n  old: "keep"\n' + installer.render_block('  ')).encode(), True))
+        included = self.base / 'commands.yaml'
+        included.write_text('old: "keep"\n' + installer.render_block(pr7=True))
+        self.main.write_text('shell_command: !include commands.yaml\n')
+        self.assertEqual(installer.plan_configuration(self.base), (
+            included, ('old: "keep"\n' + installer.render_block()).encode(), True))
+        directory = self.base / 'commands'
+        directory.mkdir()
+        target = directory / 'midea_cloud_probe_actions.yaml'
+        target.write_text(installer.render_block(pr7=True))
+        self.main.write_text('shell_command: !include_dir_merge_named commands\n')
+        self.assertEqual(installer.plan_configuration(self.base), (target, installer.render_block().encode(), True))
+
+    def test_locally_changed_pr7_template_is_not_claimed(self):
+        text = installer.render_block(root=True, pr7=True).replace('invalid_variant', 'arbitrary_mode')
+        self.main.write_text(text)
+        self.assert_error('managed_changed', installer.plan_configuration, self.base)
+        self.assertEqual(self.main.read_text(), text)
 
     def test_conflicts_edited_markers_and_duplicate_roots_are_refused(self):
         cases = [

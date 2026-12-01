@@ -30,15 +30,23 @@ SOURCE_FILES = ("core-cloud-probe.py", "cloud_new_transport.py", "probe-cloud-ne
 MODES = ("baseline_short", "baseline_long", "group1")
 LEGACY_COMMANDS = tuple(f"midea_cloud_probe_{mode}" for mode in MODES)
 COMPARE_NAME = "midea_cloud_probe_compare"
-COMPARE_VARIANTS = ("state_lua", "group1_compact", "group4_lua", "group4_compact")
+PR7_COMPARE_VARIANTS = ("state_lua", "group1_compact", "group4_lua", "group4_compact")
+COMPARE_VARIANTS = PR7_COMPARE_VARIANTS + (
+    "appliance_info", "capabilities_lua_first", "capabilities_lua_second",
+)
 COMMANDS = LEGACY_COMMANDS + (COMPARE_NAME,)
 CORE_SCRIPT = "/config/midea-diagnostics/core-actions/core-cloud-probe.py"
 # Only fixed literals are emitted. Never put the supplied `variant` itself in
 # the command text: an unknown/missing value must fail the worker CLI whitelist.
-COMPARE_ARGUMENT = ''.join(
-    "{% " + ("if" if index == 0 else "elif") + " variant | default('') == '" + value + "' %}" + value
-    for index, value in enumerate(COMPARE_VARIANTS)
-) + "{% else %}invalid_variant{% endif %}"
+def compare_argument(variants):
+    return ''.join(
+        "{% " + ("if" if index == 0 else "elif") + " variant | default('') == '" + value + "' %}" + value
+        for index, value in enumerate(variants)
+    ) + "{% else %}invalid_variant{% endif %}"
+
+
+COMPARE_ARGUMENT = compare_argument(COMPARE_VARIANTS)
+PR7_COMPARE_ARGUMENT = compare_argument(PR7_COMPARE_VARIANTS)
 BEGIN = "# BEGIN MIDEA CLOUD PROBE ACTIONS (managed)"
 END = "# END MIDEA CLOUD PROBE ACTIONS (managed)"
 OWNER = "midea-cloud-control/ha-probe-actions/v1"
@@ -186,7 +194,7 @@ def within_config(base, relative):
     return target
 
 
-def render_block(indent="", *, root=False, newline="\n", legacy=False):
+def render_block(indent="", *, root=False, newline="\n", legacy=False, pr7=False):
     body_indent = "  " if root else indent
     lines = [indent + BEGIN]
     if root:
@@ -194,9 +202,15 @@ def render_block(indent="", *, root=False, newline="\n", legacy=False):
     for mode, name in zip(MODES, LEGACY_COMMANDS):
         lines.append(f'{body_indent}{name}: "python3 -E -s {CORE_SCRIPT} {mode}"')
     if not legacy:
-        lines.append(f'{body_indent}{COMPARE_NAME}: "python3 -E -s {CORE_SCRIPT} {COMPARE_ARGUMENT}"')
+        argument = PR7_COMPARE_ARGUMENT if pr7 else COMPARE_ARGUMENT
+        lines.append(f'{body_indent}{COMPARE_NAME}: "python3 -E -s {CORE_SCRIPT} {argument}"')
     lines.append(indent + END)
     return newline.join(lines) + newline
+
+
+def recognized_blocks(indent="", *, root=False):
+    return (render_block(indent, root=root), render_block(indent, root=root, pr7=True),
+            render_block(indent, root=root, legacy=True))
 
 
 def existing_managed_block(text, *, path=None, base=None):
@@ -212,9 +226,9 @@ def existing_managed_block(text, *, path=None, base=None):
     start, end = starts[0], ends[0] + 1
     indent = lines[start][:len(lines[start]) - len(lines[start].lstrip(" "))]
     observed = "".join(lines[start:end]).replace("\r\n", "\n")
-    candidates = [render_block(indent, legacy=legacy) for legacy in (False, True)]
+    candidates = list(recognized_blocks(indent))
     if not indent:
-        candidates.extend(render_block(root=True, legacy=legacy) for legacy in (False, True))
+        candidates.extend(recognized_blocks(root=True))
     if observed not in candidates:
         raise config_error("managed_changed", path=path, base=base, line=start + 1, reason="managed_block")
     outside = "".join(lines[:start] + ['\n'] * (end - start) + lines[end:])
@@ -223,7 +237,7 @@ def existing_managed_block(text, *, path=None, base=None):
 
 
 def upgrade_managed_block(text, managed):
-    """Replace only an exact recognized v1/v2 block, preserving its surroundings."""
+    """Replace only an exact recognized v1/v2/v3 block, preserving its surroundings."""
     start, end = managed
     lines = text.splitlines(keepends=True)
     indent = lines[start][:len(lines[start]) - len(lines[start].lstrip(' '))]
@@ -350,9 +364,7 @@ def append_mapping(path, text, *, base=None):
     managed = existing_managed_block(text, path=path, base=base)
     if managed:
         lines = text.splitlines(keepends=True)
-        if "".join(lines[managed[0]:managed[1]]).replace("\r\n", "\n") not in (
-            render_block(), render_block(legacy=True)
-        ):
+        if "".join(lines[managed[0]:managed[1]]).replace("\r\n", "\n") not in recognized_blocks():
             raise config_error("managed_changed", path=path, base=base, line=managed[0] + 1, reason="managed_block")
         return path, upgrade_managed_block(text, managed).encode(), True
     check_command_conflicts(text, path=path, base=base)
@@ -406,7 +418,7 @@ def plan_configuration(base):
         if target.exists() or target.is_symlink():
             content = config_text(target, base=base)
             managed = existing_managed_block(content, path=target, base=base)
-            if managed is None or content not in (render_block(), render_block(legacy=True)):
+            if managed is None or content not in recognized_blocks():
                 raise config_error("managed_changed", path=target, base=base, line=1, reason="managed_block")
             return target, upgrade_managed_block(content, managed).encode(), True
         return target, render_block().encode(), False
@@ -659,7 +671,8 @@ def run(args):
         validate_managed_files(directory, relative_config)
         manifest = {
             "owner": OWNER, "revision": args.revision, "configuration": relative_config,
-            "action_schema_version": 2, "commands": list(COMMANDS),
+            "action_schema_version": 3, "commands": list(COMMANDS),
+            "compare_variants": list(COMPARE_VARIANTS),
             "files": {name: sha256(data) for name, data in sources.items()},
         }
         writes = {directory / name: data for name, data in sources.items()}
