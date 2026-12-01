@@ -102,6 +102,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(set(installer.COMPARE_VARIANTS), {
             'state_lua', 'group1_compact', 'group4_lua', 'group4_compact',
             'appliance_info', 'capabilities_lua_first', 'capabilities_lua_second',
+            'lan_discovery', 'lan_state', 'lan_group1', 'lan_group1_compact',
+            'lan_group4_lua', 'lan_group4_compact',
         })
 
     def test_exact_legacy_blocks_upgrade_in_supported_locations(self):
@@ -143,28 +145,29 @@ class InstallerTests(unittest.TestCase):
         self.assert_error('command_conflict', installer.plan_configuration, self.base)
 
     def test_existing_install_upgrade_updates_manifest_and_rolls_back_failed_reload(self):
-        for old_schema, fail_reload in ((1, False), (1, True), (2, False), (2, True)):
+        for old_schema, fail_reload in ((1, False), (1, True), (2, False), (2, True), (3, False), (3, True)):
             with self.subTest(old_schema=old_schema, fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
                 main = base / 'configuration.yaml'
-                old_config = '# keep original\n' + installer.render_block(root=True, legacy=old_schema == 1, pr7=old_schema == 2)
+                old_config = '# keep original\n' + installer.render_block(
+                    root=True, legacy=old_schema == 1, pr7=old_schema == 2, pr8=old_schema == 3)
                 main.write_text(old_config)
                 directory = base / 'midea-diagnostics' / 'core-actions'
                 directory.mkdir(parents=True, mode=0o700)
-                old_sources = {name: b'# old installed source\n' for name in installer.SOURCE_FILES}
+                old_sources = {name: b'# old installed source\n' for name in installer.LEGACY_SOURCE_FILES}
                 new_sources = {name: b'# new installed source\n' for name in installer.SOURCE_FILES}
                 for name, data in old_sources.items():
                     (directory / name).write_bytes(data)
                 manifest = {'owner': installer.OWNER, 'revision': 'a' * 40,
                             'configuration': 'configuration.yaml',
                             'files': {name: installer.sha256(data) for name, data in old_sources.items()}}
-                if old_schema == 2:
-                    manifest.update(action_schema_version=2, commands=list(installer.COMMANDS))
+                if old_schema >= 2:
+                    manifest.update(action_schema_version=old_schema, commands=list(installer.COMMANDS))
                 old_manifest = json.dumps(manifest).encode()
                 (directory / installer.MANIFEST).write_bytes(old_manifest)
                 api = Mock()
                 previous = {'reload', 'haierpi_adaptive_logs'} | set(installer.LEGACY_COMMANDS)
-                if old_schema == 2:
+                if old_schema >= 2:
                     previous.add(installer.COMPARE_NAME)
                 api.commands.side_effect = [previous, previous if fail_reload else previous | {installer.COMPARE_NAME}]
                 if fail_reload:
@@ -182,11 +185,12 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual((directory / installer.MANIFEST).read_bytes(), old_manifest)
                     for name, data in old_sources.items():
                         self.assertEqual((directory / name).read_bytes(), data)
+                    self.assertFalse((directory / 'lan_read_transport.py').exists())
                     self.assertEqual(api.reload.call_count, 2)
                 else:
                     updated = json.loads((directory / installer.MANIFEST).read_bytes())
                     self.assertEqual(updated['revision'], 'b' * 40)
-                    self.assertEqual(updated['action_schema_version'], 3)
+                    self.assertEqual(updated['action_schema_version'], 4)
                     self.assertEqual(updated['commands'], list(installer.COMMANDS))
                     self.assertEqual(updated['compare_variants'], list(installer.COMPARE_VARIANTS))
                     self.assertEqual(main.read_text(), '# keep original\n' + installer.render_block(root=True))
@@ -225,6 +229,28 @@ class InstallerTests(unittest.TestCase):
         self.main.write_text(text)
         self.assert_error('managed_changed', installer.plan_configuration, self.base)
         self.assertEqual(self.main.read_text(), text)
+
+    def test_exact_pr8_include_upgrades_but_modified_template_is_rejected(self):
+        included = self.base / 'commands.yaml'
+        included.write_text('old: "keep"\n' + installer.render_block(pr8=True))
+        self.main.write_text('shell_command: !include commands.yaml\n')
+        self.assertEqual(installer.plan_configuration(self.base), (
+            included, ('old: "keep"\n' + installer.render_block()).encode(), True))
+        included.write_text(installer.render_block(pr8=True).replace('invalid_variant', 'different'))
+        self.assert_error('managed_changed', installer.plan_configuration, self.base)
+
+    def test_old_manifest_cannot_claim_an_untracked_lan_module(self):
+        directory = self.base / 'core-actions'
+        directory.mkdir()
+        files = {name: b'# existing code\n' for name in installer.LEGACY_SOURCE_FILES}
+        for name, data in files.items():
+            (directory / name).write_bytes(data)
+        manifest = {'owner': installer.OWNER, 'configuration': 'configuration.yaml',
+                    'files': {name: installer.sha256(data) for name, data in files.items()}}
+        (directory / installer.MANIFEST).write_text(json.dumps(manifest))
+        installer.validate_managed_files(directory, 'configuration.yaml')
+        (directory / 'lan_read_transport.py').write_text('# user maintained\n')
+        self.assert_error('managed_changed', installer.validate_managed_files, directory, 'configuration.yaml')
 
     def test_conflicts_edited_markers_and_duplicate_roots_are_refused(self):
         cases = [

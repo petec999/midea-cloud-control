@@ -245,11 +245,11 @@ and mode mapping are not used.
 
 For installations where the assistant can call HA actions but cannot execute
 terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
-`shell_command` actions and one comparison action with seven fixed
+`shell_command` actions and one comparison action with thirteen fixed
 read variants. Run the installer from the HA terminal using the full revision
 containing the worker. Running a newer pinned revision upgrades an unchanged
 managed installation, including the original three-action layout and the
-first four-action comparison layout:
+earlier four-action comparison layouts:
 
 ```bash
 python3 tools/install-ha-probe-actions.py --revision FULL_COMMIT_SHA
@@ -291,6 +291,12 @@ data:
 | `appliance_info` | The upstream appliance-information query; retains only validated AA header metadata |
 | `capabilities_lua_first` | The vendor Lua's exact first capability query |
 | `capabilities_lua_second` | The vendor Lua's exact second capability query |
+| `lan_discovery` | Bounded local discovery of the selected appliance, between cloud C0 controls |
+| `lan_state` | Three basic-state reads over a verified local connection |
+| `lan_group1` | The long service-group query, between local C0 controls |
+| `lan_group1_compact` | The compact service-group query, between local C0 controls |
+| `lan_group4_lua` | The vendor power/energy query, between local C0 controls |
+| `lan_group4_compact` | The compact power/energy query, between local C0 controls |
 
 These are separate short trials with 2-second gaps. Group-4 results retain raw
 measurement values with unverified units; they are not validated watts, kWh or
@@ -299,8 +305,24 @@ not measurements. The two fixed Lua capability frames use the version byte
 found in those exact frames; this does not change the version of C0 or C1
 queries. A reported energy-capability enum is preserved as a declaration,
 without claiming that a power or energy measurement has been obtained.
-See the [audit](docs/telemetry-audit.md) for completed live comparisons and the
-separate, newly prepared metadata probes.
+See the [audit](docs/telemetry-audit.md) for completed live cloud comparisons
+and the separate, newly prepared LAN probes.
+
+Local discovery sends one standard discovery datagram to each of the two
+documented UDP ports and listens briefly. It does not scan address ranges.
+Only a V2/V3 reply matching the selected appliance ID is considered; other
+devices and V1/XML replies are discarded without authentication or TCP reads.
+Discovery success alone is not a successful appliance-state read.
+
+The LAN measurement variants verify the target, then perform their controls
+and optional read over the local connection. A V3 target requires a matching
+token/key from the same selected account and appliance; the two documented
+UDP-ID encodings are bounded, and the first valid matching pair ends the
+lookup. One authentication attempt is permitted. Credentials remain in
+memory, are never printed or written to disk, and an authentication failure
+ends the trial without falling back to V2 or another account. V2 uses its own
+local transport without a V3 token. Model metadata, discovery, cloud requests,
+authentication and AC reads are reported separately.
 
 No action accepts command text or device-control arguments. The comparison
 template and worker both restrict the variant to this fixed list. They return a

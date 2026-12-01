@@ -12,6 +12,7 @@ sys.path.insert(0, str(TOOLS))
 import cloud_new_transport as transport
 from msmart import crc8
 from msmart.device.AC import command as ac
+from msmart.lan import Security
 
 KEY = b"0123456789abcdef"
 IV = b"fedcba9876543210"
@@ -139,6 +140,49 @@ class FakeSession:
 
 
 class CryptoAndFrameTests(unittest.TestCase):
+    def test_shared_frame_builder_keeps_the_closed_read_allowlist(self):
+        class FakeKnown(transport.KnownReadCommand):
+            pass
+        for value in (b"\xaa", bytearray(state_frame()), ac.SetStateCommand(),
+                      ac.GetGroupDataCommand(2), ac.GetCapabilitiesCommand(),
+                      FakeKnown("state_lua")):
+            with self.subTest(kind=type(value).__name__), self.assertRaises(transport.NewCloudError):
+                transport.read_command_frame(value)
+        command = ac.GetStateCommand()
+        command.tobytes = lambda: (_ for _ in ()).throw(AssertionError("instance encoder used"))
+        raw = transport.read_command_frame(command)
+        self.assertEqual(raw[8:11], b"\x00\x03\x41")
+        with patch.object(transport.secrets, "randbelow", return_value=0):
+            for variant, expected in KNOWN_QUERY_FIXTURES.items():
+                self.assertEqual(transport.read_command_frame(
+                    transport.KnownReadCommand(variant)).hex(), expected)
+
+    def test_udp_derivations_match_the_pinned_upstream_for_both_endians(self):
+        for identifier in (1, 123, 0x123456789ABC, 2**48 - 1):
+            for endian in ("little", "big"):
+                with self.subTest(identifier=identifier, endian=endian):
+                    self.assertEqual(transport._lan_udpid(str(identifier), endian),
+                                     Security.udpid(identifier.to_bytes(6, endian)).hex())
+
+    def test_private_lan_credential_record_rejects_bad_shapes_and_redacts_repr(self):
+        for length in (1, 32, 64, 96, transport.MAX_LAN_TOKEN_BYTES):
+            record = transport.LanCredentials("123", "little", b"\xA7" * length, b"\xD3" * 32)
+            self.assertEqual(str(record), "LanCredentials(<redacted>)")
+            self.assertEqual(repr((record,)), "(LanCredentials(<redacted>),)")
+            with self.assertRaises((AttributeError, TypeError)):
+                record.token = b"replaced"
+            with self.assertRaises(TypeError):
+                json.dumps(record)
+        for args in (("00123", "little", b"x", bytes(32)),
+                     (str(2**48), "little", b"x", bytes(32)),
+                     ("123", "other", b"x", bytes(32)),
+                     ("123", "big", b"", bytes(32)),
+                     ("123", "big", bytes(1025), bytes(32)),
+                     ("123", "big", bytearray(b"x"), bytes(32)),
+                     ("123", "big", b"x", bytes(16))):
+            with self.assertRaisesRegex(ValueError, "^Invalid LAN credential record$"):
+                transport.LanCredentials(*args)
+
     def test_known_query_shapes_match_independent_fixtures(self):
         with patch.object(transport.secrets, "randbelow", return_value=0):
             for variant, expected in KNOWN_QUERY_FIXTURES.items():
@@ -463,8 +507,183 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "sn": "secret-serial", "unused": "secret-token",
         }]})
         result = await client.list_appliances()
-        self.assertEqual(result, {"123": {"name": "Test", "type": 172, "online": True}})
+        self.assertEqual(result, {"123": {
+            "name": "Test", "type": 172, "online": True, "model_number": None}})
         self.assertNotIn("secret", json.dumps(result))
+
+    async def test_model_number_is_only_the_explicit_numeric_api_field(self):
+        client = self.make_client()
+        cases = ((12877, 12877), ("0012877", 12877), (0, 0), ("0", 0),
+                 (None, None), (True, None), (False, None), (-1, None),
+                 (12.0, None), (" 12877", None), ("１２８７７", None),
+                 ("private-serial", None), (str(2**64), None), (2**64, None))
+        items = [{"id": str(index + 1), "type": "0xAC", "modelNumber": value,
+                  "model": "private-model-fallback", "SN": "private-SN",
+                  "sn": "private-sn", "ip": "private-ip", "mac": "private-mac"}
+                 for index, (value, _) in enumerate(cases)]
+        items.append({"id": "99", "type": "0xAC", "model": "12877"})
+        client._api_request = AsyncMock(return_value={"list": items})
+        result = await client.list_appliances()
+        for index, (_, expected) in enumerate(cases):
+            self.assertEqual(result[str(index + 1)]["model_number"], expected)
+        self.assertIsNone(result["99"]["model_number"])
+        self.assertNotIn("private", json.dumps(result))
+
+    async def test_returned_appliance_list_cannot_grant_credential_membership(self):
+        client = self.make_client()
+        client._api_request = AsyncMock(return_value={"list": [
+            {"id": "123", "type": "0xAC"}, {"id": "456", "type": "0xDB"},
+        ]})
+        result = await client.list_appliances()
+        result["789"] = dict(result["123"])
+        result["456"]["type"] = 0xAC
+        client._api_request.reset_mock()
+        for identifier, expected in (("789", "appliance_not_listed"), ("456", "unsupported_appliance")):
+            with self.assertRaises(transport.NewCloudError) as ctx:
+                await client.get_lan_credentials(identifier)
+            self.assertEqual(ctx.exception.details["status"], expected)
+        client._api_request.assert_not_awaited()
+
+    async def test_lan_credentials_use_same_session_and_stop_at_first_matching_pair(self):
+        client = transport.NewCloudClient("test@example.invalid", "synthetic-password")
+        token, key = "a7" * 64, "d3" * 32
+        udpid = Security.udpid((123).to_bytes(6, "little")).hex()
+        client._session = FakeSession([
+            FakeResponse({"errorCode": 0, "result": {"loginId": "synthetic-login"}}),
+            FakeResponse({"errorCode": 0, "result": {
+                "sessionId": "synthetic-session", "accessToken": TOKEN, "randomData": RANDOM}}),
+            FakeResponse({"errorCode": 0, "result": {"list": [
+                {"id": "123", "type": "0xAC", "modelNumber": "12877"}]}}),
+            FakeResponse({"errorCode": 0, "result": {"tokenlist": [
+                {"udpId": "0" * 32, "token": "foreign-not-hex", "key": "foreign-not-hex"},
+                {"udpId": udpid.upper(), "token": token.upper(), "key": key.upper()},
+            ]}}),
+        ])
+        await client.login()
+        appliances = await client.list_appliances()
+        result = await client.get_lan_credentials("123")
+        self.assertEqual(len(result), 1)
+        record = result[0]
+        self.assertIs(type(record), transport.LanCredentials)
+        self.assertEqual((record.appliance_id, record.endian), ("123", "little"))
+        self.assertEqual((record.token, record.key), (bytes.fromhex(token), bytes.fromhex(key)))
+        self.assertEqual(appliances["123"]["model_number"], 12877)
+        self.assertEqual(client.api_request_count, 4)  # Two login calls, list, token.
+        self.assertEqual(client.lan_credential_request_count, 1)
+        url, request = client._session.calls[-1]
+        self.assertEqual(url, "https://mapp.appsmb.com/v1/iot/secure/getToken")
+        self.assertEqual(request["data"]["sessionId"], "synthetic-session")
+        self.assertEqual(request["data"]["applianceCodes"], "123")
+        self.assertEqual(request["data"]["udpid"], udpid)
+        self.assertEqual(request["data"]["appId"], "1017")
+        self.assertNotIn("password", request["data"])
+        self.assertFalse(request["allow_redirects"])
+        self.assertNotIn(token, repr(result))
+        self.assertNotIn(key, repr(result))
+        self.assertNotIn(udpid, repr(result))
+        with self.assertRaises(transport.NewCloudError):
+            await client.get_lan_credentials("123")
+        self.assertEqual(client.api_request_count, 4)
+        await client.close()
+        self.assertEqual(client.api_request_count, 4)
+        self.assertEqual(client.lan_credential_request_count, 1)
+
+    async def test_second_udp_derivation_is_used_only_after_no_matching_entry(self):
+        client = self.make_client()
+        little = Security.udpid((123).to_bytes(6, "little")).hex()
+        big = Security.udpid((123).to_bytes(6, "big")).hex()
+        client._api_request = AsyncMock(side_effect=[
+            {"tokenlist": [{"udpId": big, "token": "a7" * 64, "key": "d3" * 32}]},
+            {"tokenlist": [{"udpId": big, "token": "a7" * 64, "key": "d3" * 32}]},
+        ])
+        result = await client.get_lan_credentials(123)
+        self.assertEqual(result[0].endian, "big")
+        self.assertEqual(client.lan_credential_request_count, 2)
+        self.assertEqual([call.args for call in client._api_request.await_args_list], [
+            ("/v1/iot/secure/getToken", {"udpid": little, "applianceCodes": "123"}),
+            ("/v1/iot/secure/getToken", {"udpid": big, "applianceCodes": "123"}),
+        ])
+
+    async def test_no_matching_credentials_is_empty_and_never_uses_saved_defaults(self):
+        client = self.make_client()
+        client._api_request = AsyncMock(return_value={"tokenlist": []})
+        self.assertEqual(await client.get_lan_credentials("123"), ())
+        self.assertEqual(client.lan_credential_request_count, 2)
+        client._api_request.assert_awaited()
+        with self.assertRaises(transport.NewCloudError):
+            await client.get_lan_credentials("123")
+        self.assertEqual(client._api_request.await_count, 2)
+        # A symmetric six-byte ID produces one distinct UDP ID, not a retry.
+        client = self.make_client()
+        symmetric = str(0x010000000001)
+        client._appliances = {symmetric: {"type": 0xAC}}
+        client._api_request = AsyncMock(return_value={"tokenlist": []})
+        self.assertEqual(await client.get_lan_credentials(symmetric), ())
+        self.assertEqual(client.lan_credential_request_count, 1)
+
+    async def test_credential_gate_rejects_other_accounts_apps_regions_and_devices_before_http(self):
+        cases = (
+            ({"_cloud_name": "Midea Air"}, "123", "read_not_allowed"),
+            ({"region": "eu"}, "123", "read_not_allowed"),
+            ({"_api_url": "https://other.invalid"}, "123", "read_not_allowed"),
+            ({"_session_id": None}, "123", "not_authenticated"),
+            ({"_key": None}, "123", "not_authenticated"),
+            ({"_appliances": None}, "123", "appliance_not_listed"),
+            ({}, "456", "appliance_not_listed"),
+            ({"_appliances": {"123": {"type": 0xDB}}}, "123", "unsupported_appliance"),
+            ({}, str(2**48), "read_not_allowed"),
+            ({}, True, "read_not_allowed"),
+        )
+        for updates, identifier, expected in cases:
+            client = self.make_client()
+            for name, value in updates.items():
+                setattr(client, name, value)
+            client._api_request = AsyncMock()
+            with self.subTest(expected=expected), self.assertRaises(transport.NewCloudError) as ctx:
+                await client.get_lan_credentials(identifier)
+            self.assertEqual(ctx.exception.details["status"], expected)
+            self.assertEqual(client.lan_credential_request_count, 0)
+            client._api_request.assert_not_awaited()
+
+    async def test_malformed_matching_secret_or_ambiguous_list_stops_without_a_second_request(self):
+        udpid = Security.udpid((123).to_bytes(6, "little")).hex()
+        valid = {"udpId": udpid, "token": "a7" * 64, "key": "d3" * 32}
+        invalid = []
+        for token in (None, "", "abc", "not-secret-hex", "a7 " * 64, "a7" * 1025, b"a7"):
+            invalid.append({"tokenlist": [dict(valid, token=token)]})
+        for key in (None, "", "d3" * 16, "d3" * 24, "d3" * 31, "d3" * 33, "private-secret"):
+            invalid.append({"tokenlist": [dict(valid, key=key)]})
+        invalid.extend(({"tokenlist": [valid, valid]}, {"tokenlist": None},
+                        {"tokenlist": ["private-secret"]}, {}))
+        for payload in invalid:
+            client = self.make_client()
+            client._api_request = AsyncMock(return_value=payload)
+            with self.assertRaises(transport.NewCloudError) as ctx:
+                await client.get_lan_credentials("123")
+            self.assertIn(ctx.exception.details["status"], ("invalid_reply", "invalid_api_result"))
+            self.assertNotIn("private", str(ctx.exception))
+            self.assertNotIn(udpid, repr(ctx.exception.details))
+            self.assertNotIn(valid["token"], repr(ctx.exception.details))
+            client._api_request.assert_awaited_once()
+            self.assertEqual(client.lan_credential_request_count, 1)
+
+    async def test_auth_limit_network_and_api_failures_stop_without_retry_or_fallback(self):
+        failures = [FakeResponse({"errorCode": code, "msg": "private-secret", "result": {}})
+                    for code in (3106, 3144, 3201, 3301, 3004)]
+        failures += [FakeResponse(b"private-secret", status=status) for status in (401, 403, 429)]
+        failures += [TimeoutError("private-secret"), OSError("private-secret")]
+        for failure in failures:
+            client = self.make_client()
+            client._session = FakeSession([failure])
+            with self.assertRaises(transport.NewCloudError) as ctx:
+                await client.get_lan_credentials("123")
+            self.assertEqual(client.api_request_count, 1)
+            self.assertEqual(client.lan_credential_request_count, 1)
+            self.assertEqual(len(client._session.calls), 1)
+            self.assertNotIn("private-secret", repr(ctx.exception.details))
+            with self.assertRaises(transport.NewCloudError):
+                await client.get_lan_credentials("123")
+            self.assertEqual(len(client._session.calls), 1)
 
     async def test_read_only_gate_and_membership_make_no_network_request(self):
         client = self.make_client()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one fixed, bounded read-only diagnostic from the Home Assistant Core.
 
-Only ten fixed positional modes are accepted. There are no command, account,
+Only fixed positional modes are accepted. There are no command, account,
 device-ID, host or password arguments. Reports contain decoded measurements
 and safe failure categories; authentication stays inside the local process.
 """
@@ -29,6 +29,8 @@ MAX_RUNTIME_SECONDS = 50
 WORK_SECONDS = 48
 CLEANUP_SECONDS = 1
 REQUEST_SECONDS = 12
+LAN_REQUEST_SECONDS = 5
+DISCOVERY_SECONDS = 3
 MODES = {
     "baseline_short": (2, ("state_before", "state_middle", "state_after")),
     "baseline_long": (15, ("state_before", "state_middle", "state_after")),
@@ -43,6 +45,11 @@ COMPARISON_VARIANTS = {
     "capabilities_lua_first": "capabilities",
     "capabilities_lua_second": "capabilities",
 }
+LAN_VARIANTS = {
+    "lan_discovery": "discovery", "lan_state": "state", "lan_group1": "group1",
+    "lan_group1_compact": "group1", "lan_group4_lua": "group4", "lan_group4_compact": "group4",
+}
+COMPARISON_VARIANTS.update(LAN_VARIANTS)
 MODES.update({variant: (2, ("state_before", variant, "state_after"))
               for variant in COMPARISON_VARIANTS})
 AUTH_FAILURE_CODES = frozenset((3101, 3102, 3106, 3144, 3201, 3301, 7610, 65027))
@@ -50,6 +57,13 @@ AUTH_FAILURE_HTTP_STATUSES = frozenset((401, 403, 429))
 AUTH_FAILURE_STATUSES = frozenset((
     "authentication_error", "not_authenticated", "invalid_session", "missing_session",
 ))
+LAN_FAILURE_STATUSES = frozenset((
+    "discovery_timeout", "discovery_ambiguous", "invalid_discovery", "missing_lan_credentials",
+    "lan_authentication_failed", "no_reply", "unexpected_response", "read_not_allowed",
+    "appliance_not_listed", "invalid_frame", "timeout", "network_error",
+    "client_closed",
+))
+LAN_FAILURE_STAGES = frozenset(("discovery", "authentication", "request", "protocol", "cleanup", "read_guard"))
 
 
 class ProbeBusy(Exception):
@@ -60,16 +74,28 @@ class LibraryUnsupported(Exception):
     """Required library interfaces are absent; no cloud request was attempted."""
 
 
+class LanSetupFailed(Exception):
+    def __init__(self, status, stage):
+        self.details = {"status": status, "stage": stage}
+        super().__init__(status)
+
+
 class ResponseCapture:
     """Capture exactly one read's response, never a previous request's header."""
 
     def __init__(self, client):
         self.client = client
         self.response = None
+        self.error = None
 
     async def send_read(self, identifier, command):
         self.response = None
-        self.response = await self.client.send_read(identifier, command)
+        self.error = None
+        try:
+            self.response = await self.client.send_read(identifier, command)
+        except BaseException as exc:
+            self.error = exc
+            raise
         return self.response
 
 
@@ -133,7 +159,50 @@ def library_preflight():
 def auth_failed(result):
     return (result.get("cloud_error_code") in AUTH_FAILURE_CODES
             or result.get("http_status") in AUTH_FAILURE_HTTP_STATUSES
-            or result.get("status") in AUTH_FAILURE_STATUSES)
+            or result.get("status") in AUTH_FAILURE_STATUSES
+            or result.get("status") in ("missing_lan_credentials", "lan_authentication_failed", "client_closed"))
+
+
+def safe_lan_error(exc, stage, helpers):
+    result = helpers.safe_error(exc, stage)
+    details = getattr(exc, "details", {})
+    if isinstance(details, dict):
+        if details.get("status") in LAN_FAILURE_STATUSES:
+            result["status"] = details["status"]
+        if details.get("stage") in LAN_FAILURE_STAGES:
+            result["transport_stage"] = details["stage"]
+        count = details.get("udp_datagrams_sent")
+        if type(count) is int and 0 <= count <= 2:
+            result["udp_datagrams_sent"] = count
+    return result
+
+
+def safe_discovery_summary(discovered):
+    data = discovered.safe_summary()
+    result = {"status": "discovered"}
+    for key in ("lan_version", "device_type", "udp_datagrams_sent", "matching_responses"):
+        value = data.get(key)
+        if type(value) is int and 0 <= value <= 65535:
+            result[key] = value
+    mismatch = data.get("advertised_ip_mismatch")
+    if type(mismatch) is bool:
+        result["advertised_ip_mismatch"] = mismatch
+    return result
+
+
+def lan_read_count(client):
+    """Count allowed transport attempts, including timeouts but not preflight refusals."""
+    try:
+        value = client.safe_summary().get("read_attempts")
+    except Exception:
+        return None
+    return value if type(value) is int and value >= 0 else None
+
+
+async def close_clients(clients):
+    results = await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)
+    errors = [type(result).__name__ for result in results if isinstance(result, BaseException)]
+    return errors
 
 
 def finish_report(report):
@@ -143,6 +212,9 @@ def finish_report(report):
         "status": "controls_passed" if controls_passed else "inconclusive",
         "initial_state": first, "final_state": last,
     }
+    if report["mode"] in LAN_VARIANTS:
+        report["transport_controls"]["transport"] = "cloud_new_cbc" if report["mode"] == "lan_discovery" else "lan"
+        report["transport_controls"]["validates_lan_reads"] = report["mode"] != "lan_discovery" and controls_passed
     state_rows = [item for item in report["results"] if item["query"] == "state"]
     report["state_reads"] = {
         "planned": len(state_rows),
@@ -155,7 +227,8 @@ def finish_report(report):
         report["optional_probe"] = {
             "query_variant": report["mode"], "query": middle["query"],
             "status": status,
-            "observation": ({"appliance_info": "metadata_received", "capabilities": "capabilities_received"}
+            "observation": ({"appliance_info": "metadata_received", "capabilities": "capabilities_received",
+                             "discovery": "device_discovered"}
                             .get(middle["query"], "decoded") if status == "ok" else "skipped" if
                             status.startswith("skipped") or status == "not_run"
                             else "no_decoded_reply"),
@@ -180,11 +253,11 @@ def finish_report(report):
 
 
 async def read_group4_once(client, identifier, command, expected, raw_measurements,
-                           helpers, stage):
+                           helpers, stage, timeout=REQUEST_SECONDS):
     """Keep only typed group-4 byte fields, with no guessed physical units."""
     started_at = now()
     try:
-        response = await asyncio.wait_for(client.send_read(identifier, command), REQUEST_SECONDS)
+        response = await asyncio.wait_for(client.send_read(identifier, command), timeout)
         if type(response) is not expected:
             result = {"status": "no_reply" if response is None else "unexpected_response", "values": {}}
         else:
@@ -219,7 +292,8 @@ async def read_metadata_once(client, identifier, command, expected, declarations
     return result
 
 
-async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None):
+async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
+              discoverer=None, lan_client_factory=None):
     if mode not in MODES:
         raise ValueError("Unsupported probe mode")
     started = time.monotonic()
@@ -235,8 +309,23 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                      "status": "not_run", "attempted": False, "values": {}}
                     for step in sequence],
     }
+    lan_mode = mode in LAN_VARIANTS
+    lan_reads = lan_mode and mode != "lan_discovery"
+    if lan_mode:
+        report["transport"] = "lan" if lan_reads else "cloud_controls_with_udp_discovery"
+        report["query_variant"] = mode
+        report["request_counts"] = {
+            "cloud_api_requests": None, "lan_credential_api_requests": 0,
+            "udp_discovery_datagrams_sent": 0, "udp_matching_responses": 0,
+            "cloud_ac_queries": 0, "lan_ac_queries": 0, "lan_authentication_attempts": 0,
+        }
+        report["request_timeout_seconds"] = LAN_REQUEST_SECONDS if lan_reads else REQUEST_SECONDS
+        report["cloud_setup_timeout_seconds"] = REQUEST_SECONDS
+        for row in report["results"]:
+            row["transport"] = "udp_discovery" if row["query"] == "discovery" else "lan" if lan_reads else "cloud_new_cbc"
     descriptor = None
     client = None
+    lan_client = None
     stage = "lock"
     active_index = None
     variant_command = None
@@ -249,22 +338,39 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
         helpers = load_helpers() if helpers is None else helpers
         ac, report["library_versions"] = library_preflight()
         from cloud_new_transport import response_metadata
+        if lan_mode:
+            if discoverer is None or lan_client_factory is None:
+                from lan_read_transport import discover_appliance, LanReadClient
+                discoverer = discover_appliance if discoverer is None else discoverer
+                lan_client_factory = LanReadClient if lan_client_factory is None else lan_client_factory
         if mode in COMPARISON_VARIANTS:
             from cloud_new_transport import KnownReadCommand, raw_group4_measurements
-            variant_command = KnownReadCommand(mode)
+            if mode == "lan_discovery":
+                variant_command = None
+                shape, request_length = "udp_discovery_fixed_ports", None
+            elif mode in ("lan_state", "lan_group1"):
+                variant_command = ac.GetStateCommand() if mode == "lan_state" else ac.GetGroupDataCommand(1)
+                shape = "msmart_ng_state" if mode == "lan_state" else "msmart_ng_group1"
+                request_length = len(variant_command.tobytes())
+            else:
+                variant_command = KnownReadCommand(mode[4:] if lan_mode else mode)
+                shape, request_length = variant_command.source_shape, variant_command.request_length
             raw_measurements = raw_group4_measurements
             if COMPARISON_VARIANTS[mode] == "group4" and not isinstance(getattr(ac, "Group4Response", None), type):
                 raise LibraryUnsupported
-            report.update(query_variant=mode, source_shape=variant_command.source_shape,
-                          request_length=variant_command.request_length)
+            report.update(query_variant=mode, source_shape=shape)
+            if request_length is not None:
+                report["request_length"] = request_length
             for index, row in enumerate(report["results"]):
                 row["query_variant"] = mode if index == 1 else "state_default"
-                row["source_shape"] = variant_command.source_shape if index == 1 else "msmart_ng_state"
+                row["source_shape"] = shape if index == 1 else "msmart_ng_state"
             middle = report["results"][1]
             if middle["query"] in ("group1", "group4"):
                 middle["measurement_validation"] = "not_performed"
             if middle["query"] == "group4":
                 middle["units"] = "unverified"
+            if middle["query"] == "discovery":
+                middle["data_kind"] = "discovery"
             if middle["query"] in ("appliance_info", "capabilities"):
                 from cloud_new_transport import (
                     ApplianceInfoResponse, CapabilitiesDeclarationResponse, capability_declarations,
@@ -292,6 +398,45 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
             stage = "selection"
             identifier = helpers.choose_appliance(appliances, credentials, DEVICE_NAME)
 
+            async def discover_selected():
+                try:
+                    found = await asyncio.wait_for(
+                        discoverer(identifier, timeout=DISCOVERY_SECONDS), DISCOVERY_SECONDS + 0.5)
+                except BaseException as exc:
+                    details = getattr(exc, "details", {})
+                    count = details.get("udp_datagrams_sent") if isinstance(details, dict) else None
+                    report["request_counts"]["udp_discovery_datagrams_sent"] = count if type(count) is int and 0 <= count <= 2 else None
+                    report["request_counts"]["udp_matching_responses"] = None
+                    raise
+                summary = safe_discovery_summary(found)
+                if found.version not in (2, 3):
+                    raise LanSetupFailed("invalid_discovery", "discovery")
+                report["lan_discovery"] = summary
+                report["request_counts"]["udp_discovery_datagrams_sent"] = summary.get("udp_datagrams_sent")
+                report["request_counts"]["udp_matching_responses"] = summary.get("matching_responses")
+                return found
+
+            if lan_mode:
+                model_number = appliances[identifier].get("model_number")
+                report["device_model_number"] = model_number if type(model_number) is int else None
+            if lan_reads:
+                stage = "lan_discovery"
+                discovered = await discover_selected()
+                lan_credentials = None
+                if discovered.version == 3:
+                    stage = "lan_credentials"
+                    pairs = await asyncio.wait_for(client.get_lan_credentials(identifier), REQUEST_SECONDS)
+                    if not pairs:
+                        raise LanSetupFailed("missing_lan_credentials", "authentication")
+                    # The cloud helper stops at the first confirmed matching
+                    # pair. Authentication is attempted once, without fallback.
+                    lan_credentials = pairs[0]
+                stage = "lan_authentication"
+                lan_client = lan_client_factory(discovered, credentials=lan_credentials, timeout=LAN_REQUEST_SECONDS)
+                await asyncio.wait_for(lan_client.authenticate(), LAN_REQUEST_SECONDS)
+            read_client = lan_client if lan_reads else client
+            read_timeout = LAN_REQUEST_SECONDS if lan_reads else REQUEST_SECONDS
+
             for index, step in enumerate(sequence):
                 active_index = None
                 if index:
@@ -303,17 +448,37 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                     continue
                 stage = step
                 active_index = index
-                report["device_reads_attempted"] += 1
                 report["results"][index]["attempted"] = True
                 report["results"][index]["started_at"] = now()
                 query = report["results"][index]["query"]
+                if query == "discovery":
+                    try:
+                        await discover_selected()
+                        report["results"][index].update(
+                            status="ok", data_kind="discovery", discovery=report["lan_discovery"], finished_at=now())
+                    except Exception as exc:
+                        failure = safe_lan_error(exc, "lan_discovery", helpers)
+                        report["results"][index].update(failure, finished_at=now())
+                        if auth_failed(failure):
+                            report["stop_reason"] = "authentication_or_account_limit"
+                            for pending in report["results"][index + 1:]:
+                                pending["status"] = "skipped_auth_failure"
+                            break
+                        # Negative UDP discovery still gets its final cloud C0
+                        # control. It never authenticates or reads a LAN device.
+                    active_index = None
+                    continue
+                report["device_reads_attempted"] += 1
+                if lan_mode:
+                    report["request_counts"]["lan_ac_queries" if lan_reads else "cloud_ac_queries"] += 1
                 group = query == "group1"
                 command = variant_command if step in COMPARISON_VARIANTS else (
                     ac.GetGroupDataCommand(1) if group else ac.GetStateCommand())
-                capture = ResponseCapture(client)
+                previous_lan_reads = lan_read_count(lan_client) if lan_reads else None
+                capture = ResponseCapture(read_client)
                 if query == "group4":
                     result = await read_group4_once(
-                        capture, identifier, command, ac.Group4Response, raw_measurements, helpers, step)
+                        capture, identifier, command, ac.Group4Response, raw_measurements, helpers, step, read_timeout)
                 elif query in ("appliance_info", "capabilities"):
                     result = await read_metadata_once(
                         capture, identifier, command, metadata_response_type, declaration_reader, helpers, step, query)
@@ -322,7 +487,16 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                         capture, identifier, command,
                         ac.Group1Response if group else ac.StateResponse,
                         helpers.GROUP1_FIELDS if group else helpers.STATE_FIELDS,
-                        REQUEST_SECONDS, step)
+                        read_timeout, step)
+                if lan_reads and capture.error is not None:
+                    result.update(safe_lan_error(capture.error, step, helpers))
+                if lan_reads and previous_lan_reads is not None:
+                    current_lan_reads = lan_read_count(lan_client)
+                    if current_lan_reads == previous_lan_reads:
+                        # A lost V3 session is rejected before a second handshake
+                        # or AC request. Do not count it as a failed C0 reply.
+                        report["results"][index]["attempted"] = False
+                        report["device_reads_attempted"] -= 1
                 if result["status"] == "ok":
                     metadata = response_metadata(capture.response)
                     if metadata:
@@ -332,7 +506,7 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                     report["results"][index]["measurement_validation"] = "not_performed"
                 active_index = None
                 if auth_failed(result):
-                    report["stop_reason"] = "authentication_or_account_limit"
+                    report["stop_reason"] = "lan_session_unavailable" if lan_reads else "authentication_or_account_limit"
                     for pending in report["results"][index + 1:]:
                         pending["status"] = "skipped_auth_failure"
                     break
@@ -355,13 +529,37 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
         if active_index is not None:
             report["results"][active_index].update(status="cancelled", finished_at=now())
     except Exception as exc:
-        report["failure"] = (helpers.safe_error(exc, stage) if helpers is not None else
+        report["failure"] = (safe_lan_error(exc, stage, helpers) if lan_mode and helpers is not None else
+                             helpers.safe_error(exc, stage) if helpers is not None else
                              {"status": "failed", "stage": stage,
                               "error_type": type(exc).__name__, "values": {}})
+        if lan_mode and stage in ("configuration", "login", "list_appliances", "selection",
+                                  "lan_discovery", "lan_credentials", "lan_authentication"):
+            report["stop_reason"] = "lan_setup_failed"
+            for pending in report["results"]:
+                if pending["status"] == "not_run":
+                    pending["status"] = "skipped_lan_setup_failure"
     finally:
-        if client is not None:
+        if lan_mode and client is not None:
+            for attribute, key in (("api_request_count", "cloud_api_requests"),
+                                   ("lan_credential_request_count", "lan_credential_api_requests")):
+                count = getattr(client, attribute, None)
+                report["request_counts"][key] = count if type(count) is int and count >= 0 else None
+        if lan_client is not None:
             try:
-                await asyncio.wait_for(client.close(), CLEANUP_SECONDS)
+                summary = lan_client.safe_summary()
+            except Exception:
+                summary = {}
+            for attribute, key in (("authentication_attempts", "lan_authentication_attempts"),
+                                   ("read_attempts", "lan_ac_queries")):
+                count = summary.get(attribute)
+                report["request_counts"][key] = count if type(count) is int and count >= 0 else None
+        clients = [item for item in (lan_client, client) if item is not None]
+        if clients:
+            try:
+                errors = await asyncio.wait_for(close_clients(clients), CLEANUP_SECONDS)
+                if errors:
+                    report["cleanup"] = {"status": "failed", "error_types": errors, "values": {}}
             except BaseException as exc:
                 report["cleanup"] = {
                     "status": "timeout" if isinstance(exc, TimeoutError) else "failed",

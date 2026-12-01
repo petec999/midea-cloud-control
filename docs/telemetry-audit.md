@@ -282,12 +282,35 @@ display on some models. These do not justify a broad scan under a read-only
 constraint. The comparison action accepts only explicitly named variants, never
 arbitrary command bytes or control parameters.
 
-### Next prepared probes: protocol metadata and vendor capabilities
+### Protocol metadata and vendor capabilities: six additional live runs
 
-The next diagnostic revision adds three bounded read variants. **They have
-not yet been installed or run on the appliance at the time of this audit
-update.** They keep the same default C0 → one optional read → default C0
-sequence and do not change appliance settings or automatically retry.
+Revision `5ea079b3737ab342d4084b74913b0d36bfa78732` was installed and the
+three metadata variants were each tested twice on 2026-12-01 between
+11:36:01 and 11:41:06 UTC (12:36:01–12:41:06 Europe/Warsaw). They kept the
+same default C0 → one optional read → default C0 sequence. No appliance
+setting commands were sent.
+
+| Variant | Middle-query result | Surrounding C0 controls |
+| --- | --- | --- |
+| `appliance_info` | 2/2 successful A0 replies, both AA version 0, message type 160, frame length 30, body length 19 | 4/4 successful |
+| `capabilities_lua_first` | 0/2; both cloud `3176` | 4/4 successful |
+| `capabilities_lua_second` | 0/2; both cloud `3176` | 4/4 successful |
+
+The six sequences made **18 diagnostic AC queries: 12 successful C0 controls,
+two successful A0 metadata replies and four unsuccessful B5 queries**. The
+A0 middle reads took 1.126 and 1.127 seconds; B5 failures took
+9.548–9.554 seconds. No `3106` occurred. All fourteen successful responses
+had AA message-version byte 0. Production setup and ordinary polls are not
+included in these counts. The integration was restored and checked after
+every trial, and the complete two-page Core log window from 11:35:50 to
+11:41:30 UTC contained no Midea records. Ordinary reports continued advancing
+at the subsequent 11:47 UTC check.
+
+The A0 result agrees with the version already used in the tested C1 queries.
+There is no evidence-based reason to scan other version values. B5 still
+returned no capability declaration: energy enum `0x0216` remains unknown,
+not zero or false. No new compressor Hz, coil-temperature, internal-power,
+internal-energy or fan-RPM measurement was obtained in this phase.
 
 The upstream
 [appliance-information query](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/message.py)
@@ -317,6 +340,44 @@ The current HA model label is a static integration description, not a detected
 hardware model. The saved Lua source has no measured subtype, firmware or
 LAN-discovery result. Those missing metadata must not be filled from a similar
 model or from the presence of a branch in a multi-model vendor script.
+
+### Next prepared comparison: local transport
+
+The next revision prepares bounded LAN trials. **They have not yet been
+installed or executed on the appliance at this audit update.** A separate
+local path may distinguish a limitation of the cloud relay from the device's
+local protocol support; its outcome is not assumed in advance.
+
+Only the selected appliance is eligible for a local connection. A small UDP
+discovery exchange uses the two published Midea discovery ports, without
+scanning address ranges. The diagnostic filters the target identity before
+decoding identifying data, validates V2/V3 responses, rejects ambiguous
+matches and discards other devices and V1/XML replies. This last distinction
+matters because upstream discovery can fetch V1 information over TCP even
+when automatic connection is disabled.
+
+V3 authentication requires a matching token/key from the same selected account
+and appliance. The lookup uses the documented `getToken` endpoint and at most
+the two upstream UDP-ID encodings. It stops at the first valid match; API
+errors and account limits are not bypassed with another account or region.
+Only one handshake is allowed in a trial. Secrets remain in process memory,
+and authentication failure prevents subsequent AC queries and V2 fallback.
+Discovery, token retrieval, authentication and measurement are separate
+observations; a failure at one stage is not reported as absence of sensors.
+
+The measurement variants preserve C0 controls and the already reviewed
+group-1/group-4 request formats. Their three AC queries use LAN throughout.
+The discovery-only comparison has cloud C0 controls and is labeled accordingly.
+The adapter disables automatic retries and discards queued or unsolicited
+responses that cannot support the requested read. Unknown group-4 units
+remain unverified. The cloud list additionally retains an actually present,
+valid numeric `modelNumber`, without inferring a model from serial-number
+fragments or substituting zero for missing metadata.
+
+Primary implementation references are the pinned
+[msmart discovery](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/discover.py),
+[local transport](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/lan.py)
+and [NetHome Plus token lookup](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/cloud.py).
 
 ## Primary comparison sources
 
