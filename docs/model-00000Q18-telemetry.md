@@ -1,5 +1,28 @@
 # 00000Q18 / subtype 0 — Airwell/Midea telemetry leads (2026-12-01)
 
+## Heating trial correlated with the dedicated ZAMEL LEW-01 (2026-12-01, 19:10–19:22 CET)
+
+After the owner explicitly authorized switching Jaśminowa on, Home Assistant enabled HEAT with fan Auto and subsequently set the target from 23°C to 28°C. These are owner-authorized device-setting operations, unlike the passive earlier tests. The unit remained on HEAT/28°C during this observation.
+
+**Independent electrical ground truth:** Home Assistant's `sensor.zamel_lew_01_electricity_meter_power_active_phase_1` is the instantaneous dedicated AC-circuit meter; `sensor.klimatyzacja_energia_suma` matches its total active energy register to the displayed precision. Five-minute power statistics show:
+
+| Local 5-minute bin | Mean W | Min W | Max W | Meter energy change |
+| --- | ---: | ---: | ---: | ---: |
+| 19:00 | 5.65 | 5.45 | 6.00 | 0.00047 kWh |
+| 19:05 | 5.70 | 5.42 | 6.32 | 0.00047 kWh |
+| 19:10 | 405.83 | 5.06 | 639.89 | 0.03390 kWh |
+| 19:15 | 969.52 | 639.89 | 1274.04 | 0.08059 kWh |
+
+At approximately 19:22, the dedicated meter still showed about 1006 W. The large change from approximately 5.7 W standby to over 1 kW constitutes strong evidence that the refrigeration system/compressor actually started. The meter measures total appliance input, however, not compressor shaft power or commanded Hz, and a sampled watt value cannot establish a calibrated watts-to-Hz mapping.
+
+**C0 byte stability despite compressor power:** the 19-byte C0 reads between 19:10 and 19:22 changed only indexes 1 (power_on), 2 (setpoint), 11 (indoor-temperature report) and 12 (outdoor-temperature report). Once power and setpoint settled, no further non-temperature byte changed despite the ZAMEL power ramping from standby to more than 1 kW. No independently identifiable compressor-frequency, defrost or coil-temperature field has been revealed in the basic state. This is strong evidence for the observed **read path and operating episode**, not proof of global firmware impossibility.
+
+**Temperature semantics caveat:** the device-reported indoor temperature first fell to 23.5°C at 19:13:46 and then reached 30°C at 19:21:31, rising 6.5°C in 7 min 45 sec. This is unusually rapid for whole-room air temperature and may reflect a thermistor affected by local return airflow, mixing or reporting dynamics. Do not relabel this value as supply-air or coil temperature without hardware verification. The Home Assistant entity `sensor.klimatyzacja_temperatura_pomieszczenia` tracked `sensor.sypialnia_jasminowa_temperatura_wewnetrzna` with identical values and update timestamps; it is **not independent room-temperature corroboration** (its template/source should be inspected separately before asserting exact derivation).
+
+**What remains unproven:** no valid C1 service telemetry for Fr/FT, T2/T3, fan RPM or defrost; the earlier cloud 3176 failures persist. The selected NetHome Plus V3 device has no retrieved matching LAN token/key. The Airwell HDH family service display documents service variables but is not a verified machine-readable interface for this particular installed board. Model `00000Q18`, subtype 0 are LAN discovery metadata, not a fully confirmed commercial model.
+
+**Best next work without changing appliance settings:** retain passive C0 and dedicated ZAMEL power evidence, label inferred compressor activity from a *meter threshold* as an **estimate** (with hysteresis and startup delay), not measured Hz, and pursue a model/connector-verified diagnostic path if physical telemetry is truly required. Do not issue speculative C1/B1/B5 cloud commands again, publish raw private payloads, or change account pairing.
+
 ## Passive C0 byte-diff: two observed temperature states (2026-12-01)
 
 A read-only comparison of **two actual Jaśminowa C0 payloads**, taken at different times with the appliance reported off, gives a narrow reproducible result. No new cloud request or device operation is needed for this comparison.
