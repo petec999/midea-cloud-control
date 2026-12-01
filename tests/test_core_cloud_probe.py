@@ -1,0 +1,217 @@
+"""Bounded Core-worker tests with real encoders and mocked network clients."""
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from msmart import crc8
+from msmart.device.AC import command as ac
+
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+from cloud_new_transport import NewCloudError
+
+spec = importlib.util.spec_from_file_location("core_cloud_probe", TOOLS / "core-cloud-probe.py")
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+
+
+def response(group=False):
+    body = bytearray(19)
+    if group:
+        body[0], body[3], body[4], body[5] = 0xC1, 1, 45, 50
+        body[7], body[8] = 6, 230
+        body[10:15] = bytes([80, 110, 50, 60, 75])
+    else:
+        body[0], body[1], body[2], body[3] = 0xC0, 1, (4 << 5) | 8, 102
+        body[11], body[12] = 100, 60
+    frame = bytes([0xAA, 11 + len(body), 0xAC, 0, 0, 0, 0, 0, 0, 3])
+    frame += body + bytes([crc8.calculate(body)])
+    frame += bytes([(-sum(frame[1:])) & 255])
+    return ac.Response.construct(frame)
+
+
+class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "midea-diagnostics").mkdir()
+        (self.root / ".storage").mkdir()
+        self.config = self.root / ".storage" / "core.config_entries"
+        self.config.write_text(json.dumps({"data": {"entries": [{
+            "domain": "midea_cloud_control", "title": "Jaśminowa", "disabled_by": None,
+            "data": {"username": "private-account@example.invalid", "password": "private-password",
+                     "cloud": "NetHome Plus", "appliance_id": 987654321,
+                     "appliance_name": "Jaśminowa"},
+        }]}}))
+        self.config_before = self.config.read_bytes()
+        self.client = SimpleNamespace(
+            login=AsyncMock(), close=AsyncMock(),
+            list_appliances=AsyncMock(return_value={
+                "987654321": {"type": 0xAC, "name": "Jaśminowa", "online": True},
+            }),
+            send_read=AsyncMock(side_effect=[response(), response(), response()]),
+        )
+        self.factory = Mock(return_value=self.client)
+
+    async def execute(self, mode):
+        with patch.object(worker.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            report = await worker.run(mode, config_dir=self.root, client_factory=self.factory)
+        self.assertEqual(self.config.read_bytes(), self.config_before)
+        serialized = json.dumps(report)
+        for value in ("private-account", "private-password", "987654321", "Jaśminowa"):
+            self.assertNotIn(value, serialized)
+        return report, sleep
+
+    async def test_short_baseline_has_three_true_state_labels_and_no_group(self):
+        report, sleep = await self.execute("baseline_short")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["requested_sequence"], ["state_before", "state_middle", "state_after"])
+        self.assertEqual([item["query"] for item in report["results"]], ["state"] * 3)
+        self.assertEqual(report["state_reads"], {"planned": 3, "attempted": 3, "successful": 3})
+        self.assertEqual(report["baseline_stability"], "stable")
+        self.assertNotIn("group1_observation", report)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
+        self.assertTrue(all(type(call.args[1]) is ac.GetStateCommand
+                            for call in self.client.send_read.await_args_list))
+        self.client.login.assert_awaited_once()
+        self.client.close.assert_awaited_once()
+        self.assertEqual(set(report["library_versions"]), {"msmart-ng", "aiohttp", "pycryptodome"})
+
+    async def test_long_baseline_uses_fifteen_second_gaps(self):
+        report, sleep = await self.execute("baseline_long")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [15, 15])
+        self.assertEqual(report["device_reads_attempted"], 3)
+
+    async def test_group_one_sequence_is_exact_and_read_only(self):
+        self.client.send_read.side_effect = [response(), response(True), response()]
+        report, _ = await self.execute("group1")
+        commands = [call.args[1] for call in self.client.send_read.await_args_list]
+        self.assertEqual([type(command) for command in commands],
+                         [ac.GetStateCommand, ac.GetGroupDataCommand, ac.GetStateCommand])
+        self.assertEqual(commands[1]._group, 1)
+        self.assertEqual(report["group1_observation"], "decoded")
+        self.assertEqual(report["transport_controls"]["status"], "controls_passed")
+        self.assertEqual(report["results"][1]["measurement_validation"], "not_performed")
+
+    async def test_auth_failure_stops_remaining_queries_without_relogin(self):
+        for code in (3106, 3144, 7610, 65027):
+            with self.subTest(code=code):
+                self.client.login.reset_mock()
+                self.client.close.reset_mock()
+                self.client.send_read.reset_mock()
+                self.client.send_read.side_effect = [NewCloudError(
+                    "cloud_error", stage="request", cloud_error_code=code)]
+                report, sleep = await self.execute("baseline_long")
+                self.assertEqual(report["stop_reason"], "authentication_or_account_limit")
+                self.assertEqual(report["device_reads_attempted"], 1)
+                self.assertEqual([r["status"] for r in report["results"]][1:],
+                                 ["skipped_auth_failure", "skipped_auth_failure"])
+                self.client.login.assert_awaited_once()
+                self.assertEqual(self.client.send_read.await_count, 1)
+                sleep.assert_not_awaited()
+
+    async def test_failed_initial_control_skips_optional_group(self):
+        self.client.send_read.side_effect = [TimeoutError("do not print"), response()]
+        report, _ = await self.execute("group1")
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["results"][1]["status"], "skipped_initial_control_failed")
+        self.assertEqual(report["device_reads_attempted"], 2)
+        self.assertTrue(all(type(call.args[1]) is ac.GetStateCommand
+                            for call in self.client.send_read.await_args_list))
+        self.assertNotIn("do not print", json.dumps(report))
+
+    async def test_http_auth_or_rate_limit_stops_followup_reads(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                self.client.send_read.reset_mock()
+                self.client.send_read.side_effect = [NewCloudError(
+                    "http_error", stage="request", http_status=status)]
+                report, sleep = await self.execute("group1")
+                self.assertEqual(report["results"][0]["http_status"], status)
+                self.assertEqual(report["device_reads_attempted"], 1)
+                self.assertEqual(self.client.send_read.await_count, 1)
+                self.assertEqual(report["results"][1]["status"], "skipped_auth_failure")
+                sleep.assert_not_awaited()
+
+    async def test_real_report_error_pattern_retains_codes_and_no_retries(self):
+        self.client.send_read.side_effect = [
+            response(), NewCloudError("cloud_error", stage="request", cloud_error_code=3176),
+            NewCloudError("cloud_error", stage="request", cloud_error_code=3106),
+        ]
+        report, _ = await self.execute("group1")
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["results"][1]["cloud_error_code"], 3176)
+        self.assertEqual(report["results"][2]["cloud_error_code"], 3106)
+        self.assertEqual(self.client.send_read.await_count, 3)
+        self.client.login.assert_awaited_once()
+
+    async def test_missing_library_interface_fails_before_client_or_login(self):
+        with patch.object(worker, "library_preflight", side_effect=worker.LibraryUnsupported):
+            report, _ = await self.execute("baseline_short")
+        self.factory.assert_not_called()
+        self.assertEqual(report["failure"]["status"], "library_unsupported")
+        self.assertEqual(report["device_reads_attempted"], 0)
+
+    async def test_total_deadline_keeps_first_measurement_and_releases_lock(self):
+        async def send(*args):
+            if self.client.send_read.await_count == 1:
+                return response()
+            await asyncio.Event().wait()
+        self.client.send_read.side_effect = send
+        with patch.object(worker, "WORK_SECONDS", 0.2):
+            report, _ = await self.execute("baseline_short")
+        self.assertEqual(report["stop_reason"], "total_time_budget")
+        self.assertEqual(report["results"][0]["status"], "ok")
+        self.assertEqual(report["results"][1]["status"], "timeout")
+        self.assertEqual(report["results"][2]["status"], "skipped_time_budget")
+        self.assertEqual(report["device_reads_attempted"], 2)
+        self.client.close.assert_awaited_once()
+        descriptor = worker.acquire_lock(self.root)
+        os.close(descriptor)
+
+    async def test_cleanup_is_time_bounded_without_discarding_readings(self):
+        async def close():
+            await asyncio.Event().wait()
+        self.client.close.side_effect = close
+        with patch.object(worker, "CLEANUP_SECONDS", 0.02):
+            report, _ = await self.execute("baseline_short")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["cleanup"]["status"], "timeout")
+        self.assertEqual(report["state_reads"]["successful"], 3)
+
+    async def test_busy_lock_prevents_any_client_creation(self):
+        descriptor = worker.acquire_lock(self.root)
+        try:
+            report, _ = await self.execute("baseline_short")
+        finally:
+            os.close(descriptor)
+        self.factory.assert_not_called()
+        self.assertEqual(report["stop_reason"], "already_running")
+        self.assertEqual(report["device_reads_attempted"], 0)
+
+
+class CoreWorkerCliTests(unittest.TestCase):
+    def test_help_and_invalid_mode_need_no_optional_imports(self):
+        path = str(TOOLS / "core-cloud-probe.py")
+        help_result = subprocess.run([sys.executable, "-I", path, "--help"], capture_output=True, text=True)
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn("baseline_short", help_result.stdout)
+        bad = subprocess.run([sys.executable, "-I", path, "arbitrary_command"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stdout, "")
+        self.assertIn("invalid choice", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

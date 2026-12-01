@@ -141,9 +141,38 @@ NetHome Plus configuration. No new broad capability scan is introduced.
 The reference implementation's own AC mode map and command builder are not
 copied. Neither its README claims about other libraries nor the existence of
 its working basic-state path proves that optional C1 telemetry is available.
-The new transport and launcher are validated offline. A successful live test
-on the owner's account and appliance has **not yet been recorded** in this
-audit. Production integration code and existing device settings are untouched.
+The new transport and launcher initially passed offline validation. The first
+owner-run live report is now available; its results are below. Production
+integration code and existing device settings are untouched.
+
+### First live `/new` result and control follow-up
+
+The owner-run report used NetHome Plus, the global server, `msmart-ng
+2026.11.1`, `aiohttp 3.14.5` and `pycryptodome 4.7.0`, with 15-second gaps:
+
+| Step | Observed result | Request duration |
+| --- | --- | --- |
+| Initial C0 | Valid state, 19-byte payload | 0.570 seconds |
+| Group 1 | Cloud error `3176`, no decoded reply | 9.610 seconds |
+| Final C0 | Cloud error `3106` (invalid session) | 0.092 seconds |
+
+The first state proves that the new CBC transport works for this appliance's
+basic state. It did not unlock optional telemetry in this run. The failed
+final control makes the group experiment inconclusive.
+
+The concurrently running HA integration logged `3106` about 95 milliseconds
+after the optional group request ended. Its client can respond to a failed
+read by logging in again, subject to its reconnect cooldown. The timing is
+consistent with two clients invalidating each other's sessions, but does not
+prove the server's session policy. In particular, the optional `3176` preceded
+that HA warning, so it must not automatically be blamed on a later reconnect.
+
+After the separate probe had ended, three explicit HA entity refreshes
+produced fresh state reports with no new Midea log errors in the observed
+interval. This supports a healthy ordinary-read baseline; it does not test
+the optional service group. The next comparison uses C0-only sequences and
+short group-1 sequences, with valid state controls and bounded repetitions.
+No additional optional measurements have yet been established.
 
 ## Primary comparison sources
 

@@ -241,6 +241,45 @@ Protocol reference: [midea-cloud-cli at the audited revision](https://github.com
 The derived transport includes the original MIT notice. Its AC command builder
 and mode mapping are not used.
 
+### Assistant-triggered, bounded read tests in Home Assistant
+
+For installations where the assistant can call HA actions but cannot execute
+terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
+`shell_command` actions. Run the installer once from the HA terminal using the
+full revision containing the worker:
+
+```bash
+python3 tools/install-ha-probe-actions.py --revision FULL_COMMIT_SHA
+```
+
+The installer preserves existing shell commands, creates private backups,
+checks HA configuration and reloads the shell-command integration. The worker
+uses the Python and libraries inside **Home Assistant Core**, not the terminal
+add-on's virtual environment. Its files are kept in
+`/config/midea-diagnostics/core-actions/`.
+
+| Action | Device reads | Gap |
+| --- | --- | --- |
+| `shell_command.midea_cloud_probe_baseline_short` | C0 → C0 → C0 | 2 seconds |
+| `shell_command.midea_cloud_probe_baseline_long` | C0 → C0 → C0 | 15 seconds |
+| `shell_command.midea_cloud_probe_group1` | C0 → group 1 → C0 | 2 seconds |
+
+Each action accepts no command text or device-control arguments. It returns a
+sanitized JSON report in `stdout`, with the usual `stderr` and `returncode`
+fields supplied by HA. Execution is bounded to 50 seconds, below HA's
+60-second shell-command limit; concurrent workers are rejected. The worker
+checks its actual installed libraries and the selected local config entry
+before it logs in. It does not change appliance settings.
+
+The long control is useful for detecting failures that occur even without a
+service-group request. For short trials, first request a fresh HA entity
+update, then start the probe promptly. A separate diagnostic login may
+invalidate the production cloud session. The operator should restore the
+Midea config entry's runtime connection after each trial and verify a fresh
+read; changing polling preferences is unnecessary. Only trials with valid
+state controls can support a conclusion about that particular optional read
+path. Do not interpret invalid-session errors as absence of device sensors.
+
 ## Upstream contributions
 
 The fork's focused proposals remain open in the original repository: [#2 optional state fields](https://github.com/AndreiVasile96/midea-cloud-control/pull/2), [#4 cloud reliability](https://github.com/AndreiVasile96/midea-cloud-control/pull/4), [#5 read-only entities](https://github.com/AndreiVasile96/midea-cloud-control/pull/5) and [#6 Turbo/Sleep](https://github.com/AndreiVasile96/midea-cloud-control/pull/6). These branches remain separate; no claim of upstream acceptance.
