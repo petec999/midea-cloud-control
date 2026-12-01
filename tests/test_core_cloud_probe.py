@@ -339,7 +339,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["results"][1]["measurement_validation"], "not_performed")
 
     async def test_comparison_modes_have_default_controls_and_one_allowlisted_middle(self):
-        for variant in ('state_lua', 'group1_compact', 'group4_lua', 'group4_compact'):
+        for variant in ('state_lua', 'group1_compact', 'group4_lua', 'group4_compact',
+                        'state_uart', 'group1_homekit', 'group4_uart', 'group4_iobroker',
+                        'group4_nodered'):
             query = worker.COMPARISON_VARIANTS[variant]
             with self.subTest(variant=variant):
                 self.client.send_read.reset_mock()
@@ -357,7 +359,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([row['query_variant'] for row in report['results']],
                                  ['state_default', variant, 'state_default'])
                 self.assertEqual(report['results'][1]['query'], query)
-                count = 3 if variant == 'state_lua' else 2
+                count = 3 if query == 'state' else 2
                 self.assertEqual(report['state_reads'], {'planned': count, 'attempted': count, 'successful': count})
                 self.assertEqual(report['transport_controls']['status'], 'controls_passed')
                 self.assertEqual(report['middle_status'], 'ok')
@@ -366,7 +368,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
 
     async def test_group_four_reports_only_raw_selected_values_without_physical_units(self):
-        for variant in ('group4_lua', 'group4_compact'):
+        for variant in ('group4_lua', 'group4_compact', 'group4_uart',
+                        'group4_iobroker', 'group4_nodered'):
             with self.subTest(variant=variant):
                 self.client.send_read.side_effect = [response(), response(4), response()]
                 report, _ = await self.execute(variant)
@@ -420,7 +423,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['results'][1]['units'], 'unverified')
 
     async def test_metadata_variants_report_declarations_separately_from_physical_values(self):
-        for variant in ('appliance_info', 'capabilities_lua_first', 'capabilities_lua_second'):
+        for variant in ('appliance_info', 'capabilities_lua_first', 'capabilities_lua_second',
+                        'capabilities_nodered'):
             query = worker.COMPARISON_VARIANTS[variant]
             with self.subTest(variant=variant):
                 self.client.send_read.reset_mock()

@@ -44,6 +44,12 @@ COMPARISON_VARIANTS = {
     "appliance_info": "appliance_info",
     "capabilities_lua_first": "capabilities",
     "capabilities_lua_second": "capabilities",
+    "state_uart": "state",
+    "group1_homekit": "group1",
+    "group4_uart": "group4",
+    "group4_iobroker": "group4",
+    "group4_nodered": "group4",
+    "capabilities_nodered": "capabilities",
 }
 LAN_VARIANTS = {
     "lan_discovery": "discovery", "lan_state": "state", "lan_group1": "group1",

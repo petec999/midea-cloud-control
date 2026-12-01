@@ -4,7 +4,7 @@ Protocol reference: https://github.com/veghadam/midea-cloud-cli/blob/
 4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py
 Only the cloud framing/crypto is adapted; measurements use msmart-ng decoding,
 while metadata and capability declarations use narrow parsers. Device reads
-are restricted to the existing msmart queries and seven fixed query layouts.
+are restricted to the existing msmart queries and thirteen fixed query layouts.
 No device-control API is implemented. No request is automatically retried.
 
 The protocol reference is distributed under the following license:
@@ -92,15 +92,63 @@ MAX_LAN_TOKEN_BYTES = 1024
 # midealocal/message.py, MessageQueryAppliance. It has only the outer checksum.
 # B5 layouts: the reviewed private archive's all_first_frame/all_second_frame.
 # Their explicit PV=3 belongs to those two queries, not to the C1 variants.
-# Tuple entries: prefix, body length, PV, message type, body CRC, source shape.
+# UART queries: https://github.com/dudanov/MideaUART at
+# eeea6c3e9b4474f067054592b435be1c4e466815,
+# include/Appliance/AirConditioner/StatusData.h and src/Frame/Frame.cpp.
+# Keep its whole inner AA frame: header[3] = header[1] ^ header[2], initial
+# PV=0, state byte 20=03, power byte 21=04, then message ID and body CRC.
+# HomeKit group query: https://github.com/citi94/midea-homekit-dongle at
+# 911e20f423d955fedfa0cd99a5bd89ac9f5415e1, src/main.cpp GroupDataQuery.
+# Its 20 pre-CRC bytes have no message ID; its MideaUART header has the XOR.
+# ioBroker: https://github.com/TA2k/ioBroker.midea at
+# 465d738e489d1128d8ecfe327ea5461259784f04, lib/midea/devices/ac.js
+# refreshPowerUsage. The compact prefix is followed by a sequence byte.
+# We use the existing bounded random query-ID policy in that field instead
+# of importing the source's persistent poller/counter or unsupported cache.
+# Node-RED: https://github.com/reneklootwijk/node-mideahvac at
+# c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a, lib/ac.js, lib/ac_common.js
+# and test/01_cmds.spec.js. Both source fixtures explicitly have PV=3,
+# header[3]=0 and no extra message ID; B5's third byte is fixed 0x11.
+# Tuple entries: prefix, body length, PV, message type, body CRC, source
+# shape, message-ID offset (None if absent), UART header XOR.
 _KNOWN_READ_LAYOUTS = MappingProxyType({
-    "state_lua": (bytes.fromhex("418100ff"), 22, 0, 3, True, "lua_body_22"),
-    "group1_compact": (bytes.fromhex("412101410001"), 7, 0, 3, True, "compact_body_7"),
-    "group4_lua": (bytes.fromhex("41210144"), 22, 0, 3, True, "lua_body_22"),
-    "group4_compact": (bytes.fromhex("412101440001"), 7, 0, 3, True, "compact_body_7"),
-    "appliance_info": (b"", 19, 0, 0xA0, False, "appliance_info_body_19"),
-    "capabilities_lua_first": (bytes.fromhex("b50100"), 4, 3, 3, True, "lua_b5_first"),
-    "capabilities_lua_second": (bytes.fromhex("b5010101"), 5, 3, 3, True, "lua_b5_second"),
+    "state_lua": (bytes.fromhex("418100ff"), 22, 0, 3, True, "lua_body_22", 20, False),
+    "group1_compact": (bytes.fromhex("412101410001"), 7, 0, 3, True, "compact_body_7", None, False),
+    "group4_lua": (bytes.fromhex("41210144"), 22, 0, 3, True, "lua_body_22", 20, False),
+    "group4_compact": (bytes.fromhex("412101440001"), 7, 0, 3, True, "compact_body_7", None, False),
+    "appliance_info": (b"", 19, 0, 0xA0, False, "appliance_info_body_19", None, False),
+    "capabilities_lua_first": (bytes.fromhex("b50100"), 4, 3, 3, True, "lua_b5_first", None, False),
+    "capabilities_lua_second": (bytes.fromhex("b5010101"), 5, 3, 3, True, "lua_b5_second", None, False),
+    "state_uart": (bytes.fromhex("418100ff03ff0002") + bytes(12) + b"\x03",
+                   23, 0, 3, True, "uart_state_body_23", 21, True),
+    "group1_homekit": (bytes.fromhex("41210141"),
+                       21, 0, 3, True, "homekit_group1_body_21", None, True),
+    "group4_uart": (bytes.fromhex("41210144") + bytes(17) + b"\x04",
+                    24, 0, 3, True, "uart_group4_body_24", 22, True),
+    "group4_iobroker": (bytes.fromhex("412101440001"),
+                        8, 0, 3, True, "iobroker_group4_body_8", 6, False),
+    "group4_nodered": (bytes.fromhex("412101440001"),
+                       7, 3, 3, True, "nodered_group4_body_7", None, False),
+    "capabilities_nodered": (bytes.fromhex("b50111"),
+                            4, 3, 3, True, "nodered_b5_first", None, False),
+})
+
+# Match the response family/group to the named request before invoking a
+# decoder. An unsolicited C0 must not count as a successful service/power
+# read. A0 is checked separately because it has no AC payload CRC.
+_KNOWN_READ_RESPONSES = MappingProxyType({
+    "state_lua": (0xC0, None),
+    "group1_compact": (0xC1, 1),
+    "group4_lua": (0xC1, 4),
+    "group4_compact": (0xC1, 4),
+    "capabilities_lua_first": (0xB5, None),
+    "capabilities_lua_second": (0xB5, None),
+    "state_uart": (0xC0, None),
+    "group1_homekit": (0xC1, 1),
+    "group4_uart": (0xC1, 4),
+    "group4_iobroker": (0xC1, 4),
+    "group4_nodered": (0xC1, 4),
+    "capabilities_nodered": (0xB5, None),
 })
 
 # Only one-byte capability enums explicitly decoded by the pinned AC sources.
@@ -192,14 +240,17 @@ def _known_read_frame(variant):
     # object.__setattr__. No caller byte strings, properties or encoders are used.
     if type(variant) is not str or variant not in _KNOWN_READ_LAYOUTS:
         raise NewCloudError("read_not_allowed", stage="read_guard")
-    prefix, body_length, pv, message_type, body_crc, _ = _KNOWN_READ_LAYOUTS[variant]
+    (prefix, body_length, pv, message_type, body_crc, _,
+     id_offset, header_xor) = _KNOWN_READ_LAYOUTS[variant]
     body = bytearray(body_length)
     body[:len(prefix)] = prefix
-    if body_length == 22:
-        body[-2] = 1 + secrets.randbelow(254)
+    if id_offset is not None:
+        body[id_offset] = 1 + secrets.randbelow(254)
     if body_crc:
         body[-1] = _query_crc8(body[:-1])
     packet = bytearray([0xAA, 10 + body_length, 0xAC, 0, 0, 0, 0, 0, pv, message_type])
+    if header_xor:
+        packet[3] = packet[1] ^ packet[2]
     packet.extend(body)
     packet.append((-sum(packet[1:])) & 0xFF)
     return bytes(packet)
@@ -503,6 +554,13 @@ def _decode_response(data, *, expected_variant=None):
                             (data[13] & 15 == 1 and payload_length < 15) or
                             (data[13] & 15 == 4 and payload_length < 19)):
         raise NewCloudError("invalid_frame", stage="protocol")
+    if expected_variant is not None:
+        if type(expected_variant) is not str or expected_variant not in _KNOWN_READ_RESPONSES:
+            raise NewCloudError("invalid_frame", stage="protocol")
+        family, group = _KNOWN_READ_RESPONSES[expected_variant]
+        if (data[9] != 3 or data[10] != family
+                or (group is not None and (payload_length < 4 or data[13] & 15 != group))):
+            raise NewCloudError("invalid_frame", stage="protocol")
     if data[10] == 0xB5:
         if data[9] != 3:
             raise NewCloudError("invalid_frame", stage="protocol")

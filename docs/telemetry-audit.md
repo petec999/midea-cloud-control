@@ -273,7 +273,7 @@ Comparison reports therefore retain raw measurement fields with unverified
 units. They must not be used as watts, kWh or COP inputs without validation
 against the actual device model and an independent meter.
 
-Other inspected paths are not added to this test. ESPHome's pinned
+Other inspected paths were not added to that initial comparison. ESPHome's pinned
 [MideaUART power query](https://github.com/dudanov/MideaUART/blob/eeea6c3e9b4474f067054592b435be1c4e466815/include/Appliance/AirConditioner/StatusData.h)
 has another padded layout and a UART-specific execution path; its success on
 that interface does not prove cloud-relay support. Homebridge gates the BB
@@ -307,7 +307,9 @@ every trial, and the complete two-page Core log window from 11:35:50 to
 at the subsequent 11:47 UTC check.
 
 The A0 result agrees with the version already used in the tested C1 queries.
-There is no evidence-based reason to scan other version values. B5 still
+That observation does not justify scanning arbitrary version values. The
+later source comparison below identifies one specific implementation that
+uses version 3 for its power query and version 0 for state. B5 still
 returned no capability declaration: energy enum `0x0216` remains unknown,
 not zero or false. No new compressor Hz, coil-temperature, internal-power,
 internal-energy or fan-RPM measurement was obtained in this phase.
@@ -417,6 +419,73 @@ Primary implementation references are the pinned
 [msmart discovery](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/discover.py),
 [local transport](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/lan.py)
 and [NetHome Plus token lookup](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/cloud.py).
+
+### Additional source-specific cloud queries: implemented, awaiting live trials
+
+The next review found six explicitly defined read variants that differ from
+the completed trials. They are implemented in the existing bounded comparison
+worker and covered by offline tests. **No live result for these six variants
+is claimed here.** The installed four-action layout can be upgraded from its
+previous thirteen-variant allowlist to nineteen variants; it does not gain a
+general terminal, updater or arbitrary-frame interface.
+
+| Variant | Exact source difference | Intended reply |
+| --- | --- | --- |
+| `state_uart` | MideaUART, body 23 bytes; extra `03` before ID/CRC; AA header byte 3 is length XOR appliance type | C0 state control for the UART frame style |
+| `group1_homekit` | HomeKit dongle, body 21 bytes; 20 bytes before CRC, no message ID; UART XOR header | C1 group 1 |
+| `group4_uart` | MideaUART, body 24 bytes; extra `04` before ID/CRC; UART XOR header | C1 group 4 |
+| `group4_iobroker` | ioBroker, body 8 bytes; compact prefix plus sequence byte before CRC; message version 0 | C1 group 4 |
+| `group4_nodered` | node-mideahvac, body 7 bytes; exact compact query with message version 3 | C1 group 4 |
+| `capabilities_nodered` | node-mideahvac, body `B5 01 11` plus CRC; message version 3 | B5 declarations |
+
+All six have AA message type `03` and use the existing selected-account
+`/transparent/send/new` relay, between default C0 controls. The UART status
+variant first checks whether the different header/frame style can reach the
+ordinary state path. Every named variant has a fixed reply family and, for
+C1, a fixed group. An unsolicited C0 response cannot be counted as a
+successful power or service-data read. The worker preserves raw group-4
+values with unverified units and treats B5 only as capability metadata.
+
+The MideaUART definitions are pinned to
+[`StatusData.h`](https://github.com/dudanov/MideaUART/blob/eeea6c3e9b4474f067054592b435be1c4e466815/include/Appliance/AirConditioner/StatusData.h)
+and [`Frame.cpp`](https://github.com/dudanov/MideaUART/blob/eeea6c3e9b4474f067054592b435be1c4e466815/src/Frame/Frame.cpp).
+The HomeKit query follows
+[`GroupDataQuery`](https://github.com/citi94/midea-homekit-dongle/blob/911e20f423d955fedfa0cd99a5bd89ac9f5415e1/src/main.cpp).
+Those sources use the serial interface. Their inner-frame layouts are
+specific evidence for a new comparison, but their serial success does not
+establish that this appliance's cloud relay accepts the same frames.
+
+The ioBroker implementation is pinned to
+[`refreshPowerUsage`](https://github.com/TA2k/ioBroker.midea/blob/465d738e489d1128d8ecfe327ea5461259784f04/lib/midea/devices/ac.js)
+and its [packet builder](https://github.com/TA2k/ioBroker.midea/blob/465d738e489d1128d8ecfe327ea5461259784f04/lib/midea/packet.js).
+It uses LAN and adds a sequence byte before the encoder adds CRC. Its fresh
+counter starts at 1 and increments before use, so the first-call fixture has
+sequence 2. Our transport keeps its existing bounded random query-ID policy
+(1–254) for that field; tests cover both the source-first-call value and the
+permitted range. The upstream test only checks part of the body, and no
+validated device capture was found for this exact 19-byte frame. This variant
+is therefore labeled an experimental source format.
+
+The Node-RED wrapper depends on `node-mideahvac`; the independent evidence is
+in that dependency's [command implementation](https://github.com/reneklootwijk/node-mideahvac/blob/c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a/lib/ac.js)
+and [complete byte fixtures](https://github.com/reneklootwijk/node-mideahvac/blob/c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a/test/01_cmds.spec.js).
+It explicitly uses version 0 for `getStatus()` and version 3 for
+`getPowerUsage()` and the first capability query. This command-specific
+evidence supports two fixed trials despite the earlier A0/C0 version-0
+observations; it does not justify trying arbitrary versions. Its second B5
+layout repeats the already tested Lua layout and is not added as a new query.
+
+Other inspected integrations did not supply another compatible read path:
+openHAB and Gladys use group-4 forms already represented in the existing
+comparisons; `midea_auto_cloud` exposes its alternate status endpoint through
+different app-account classes; an outdoor-unit telemetry project uses a
+separate physical bus. None of those findings changes the selected NetHome
+Plus account or supplies a cloud-readable compressor-frequency measurement.
+
+No additional credential lookup, app/region fallback, B0 control or broad
+property scan is part of this batch. The meaningful next evidence is an actual
+matching C1/B5 reply with working surrounding controls. New measurements must
+be validated before they become production sensors or COP inputs.
 
 ## Primary comparison sources
 
