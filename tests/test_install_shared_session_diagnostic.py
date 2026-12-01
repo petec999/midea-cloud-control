@@ -58,7 +58,7 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.transform(CLIENT.replace(
                 "    async def _confirm_locked(self, appliance_id, expected): pass",
-                "    async def _confirm_locked(self, appliance_id, expected): pass\\n"
+                "    async def _confirm_locked(self, appliance_id, expected): pass\n"
                 "    async def _confirm_locked(self, appliance_id, expected): pass"), INIT)
 
     def test_dry_run_never_writes(self):
