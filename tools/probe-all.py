@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only cloud capability and telemetry probe; no control commands."""
+"""Cloud diagnostics; read-only by default, with explicit opt-in write tests."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,87 @@ CAPABILITIES = (
 CLOUDS = ("Ariston Clima", "NetHome Plus", "Midea Air")
 
 
+class DiagnosticReadError(Exception):
+    """An unsuccessful read, described without cloud response bodies or secrets."""
+
+    def __init__(self, status, *, error_type=None, cloud_error_code=None, stage=None):
+        super().__init__(status)
+        self.details = {"status": status}
+        if error_type is not None:
+            self.details["error_type"] = error_type
+        if isinstance(cloud_error_code, int) and not isinstance(cloud_error_code, bool):
+            self.details["cloud_error_code"] = cloud_error_code
+        if stage is not None:
+            self.details["stage"] = stage
+
+
+def failure_info(exc):
+    """Keep exception messages, raw data and account identifiers out of reports."""
+    if isinstance(exc, DiagnosticReadError):
+        return {**exc.details, "values": {}}
+    return {"status": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "failed",
+            "error_type": type(exc).__name__, "values": {}}
+
+
+async def diagnostic_send(cloud, appliance_id, command, app_key):
+    """One read through the existing relay, preserving the failure stage.
+
+    This does not reconnect or add retries. The cloud library retains its own
+    request policy. Only this diagnostic path asks it to expose typed errors.
+    """
+    from _mcc.protocol import (_ENDPOINT, aes_encrypt, aes_decrypt,
+                               derive_data_key, wrap_frame, unwrap_reply)
+    from msmart.device.AC import command as ac
+
+    key = derive_data_key(cloud._access_token, app_key)
+    data = cloud._make_general_data()
+    data.update(order=aes_encrypt(wrap_frame(command.tobytes()), key),
+                funId="0000", applianceId=str(appliance_id))
+    try:
+        response = await cloud._api_request(
+            endpoint=_ENDPOINT, data=data, raise_for_error=True)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise
+    except Exception as exc:
+        raise DiagnosticReadError(
+            "cloud_error", error_type=type(exc).__name__,
+            cloud_error_code=getattr(exc, "code", None)) from None
+
+    if response is None:
+        raise DiagnosticReadError("empty_api_result")
+    if not isinstance(response, dict):
+        raise DiagnosticReadError("invalid_api_result")
+    reply = response.get("reply")
+    if reply is None or reply == "":
+        raise DiagnosticReadError("missing_reply")
+    if not isinstance(reply, str):
+        raise DiagnosticReadError("invalid_reply")
+    try:
+        frame = unwrap_reply(aes_decrypt(reply, key))
+    except Exception as exc:
+        raise DiagnosticReadError(
+            "decode_error", stage="envelope", error_type=type(exc).__name__) from None
+    try:
+        return ac.Response.construct(frame)
+    except Exception as exc:
+        raise DiagnosticReadError(
+            "decode_error", stage="protocol", error_type=type(exc).__name__) from None
+
+
+def finish_report(report, initial_key="state", final_key="state_after"):
+    """Assess both basic-state controls; optional failures do not prove support."""
+    initial = report.get(initial_key, {}).get("status", "not_run")
+    final = report.get(final_key, {}).get("status", "not_run")
+    controls_passed = initial == "ok" and final == "ok"
+    report["status"] = "completed" if controls_passed else "inconclusive"
+    report["transport_health"] = {
+        "status": "controls_passed" if controls_passed else "inconclusive",
+        "initial_state": initial,
+        "final_state": final,
+    }
+    return 0 if controls_passed else 2
+
+
 def extract(response: Any, fields: tuple[str, ...]) -> dict[str, Any]:
     values = {}
     for field in fields:
@@ -60,7 +141,7 @@ def response_info(response):
             "payload_length": len(getattr(response, "payload", b""))}
 
 
-async def probe_command(send, command, expected, fields, timeout):
+async def probe_command(send, command, expected, fields, timeout, *, vendor_flags=False):
     """A failed optional request does not invalidate the other groups."""
     try:
         response = await asyncio.wait_for(send(command), timeout)
@@ -68,11 +149,21 @@ async def probe_command(send, command, expected, fields, timeout):
             return {"status": "no_reply" if response is None else "unexpected_response",
                     **response_info(response), "values": {}}
         values = extract(response, fields)
-        return {"status": "ok" if any(v is not None for v in values.values())
-                else "no_decoded_values", **response_info(response), "values": values}
+        result = {"status": "ok" if any(v is not None for v in values.values())
+                  else "no_decoded_values", **response_info(response), "values": values}
+        if vendor_flags and result["status"] == "ok":
+            body = response.payload
+            if len(body) >= 19 and body[0] == 0xc0:
+                result["vendor_flags"] = {
+                    "eco": bool(body[9] & 0x10),
+                    "power_saving": bool(body[8] & 0x08),
+                    "strong_wind": bool(body[8] & 0x20),
+                    "turbo": bool(body[10] & 0x02),
+                    "display_code": (body[14] & 0x70) >> 4,
+                }
+        return result
     except Exception as exc:
-        # Exception text may contain account information or raw cloud data.
-        return {"status": "failed", "error_type": type(exc).__name__, "values": {}}
+        return failure_info(exc)
 
 
 async def run(args):
@@ -113,30 +204,14 @@ async def run(args):
             aid = ids[choice - 1]
 
         async def send(command):
-            frame = await transparent_send(client._cloud, int(aid),
-                                           command.tobytes(), client._app_key)
-            return ac.Response.construct(frame) if frame is not None else None
+            return await diagnostic_send(client._cloud, int(aid), command, client._app_key)
 
         if args.state_only:
-            raw = await asyncio.wait_for(transparent_send(
-                client._cloud, int(aid), ac.GetStateCommand().tobytes(),
-                client._app_key), args.timeout)
-            if raw is None:
-                print(json.dumps({"status": "no_reply"}))
-                return 2
-            decoded = ac.Response.construct(raw)
-            report = {"status": "ok", "values": extract(decoded, STATE)}
-            body = raw[10:-2]
-            if len(body) >= 19 and body[0] == 0xc0:
-                report["vendor_flags"] = {
-                    "eco": bool(body[9] & 0x10),
-                    "power_saving": bool(body[8] & 0x08),
-                    "strong_wind": bool(body[8] & 0x20),
-                    "turbo": bool(body[10] & 0x02),
-                    "display_code": (body[14] & 0x70) >> 4,
-                }
+            report = await probe_command(
+                send, ac.GetStateCommand(), ac.StateResponse, STATE, args.timeout,
+                vendor_flags=True)
             print(json.dumps(report, indent=2))
-            return 0
+            return 0 if report["status"] == "ok" else 2
 
         if args.vendor_frames and args.test_eco:
             # Use only Jaśminowa and only a safe, simple cooling baseline.
@@ -292,50 +367,31 @@ async def run(args):
             return 0
 
         if args.transport_check:
-            # The normal transport hides API errors behind a None return.
-            # Ask the library for typed errors; never print raw HTTP bodies.
-            from _mcc.protocol import (_ENDPOINT, aes_encrypt, aes_decrypt,
-                                       derive_data_key, wrap_frame, unwrap_reply)
             import time
 
-            async def check(command):
+            async def check(command, expected):
                 start = time.monotonic()
                 try:
-                    cloud = client._cloud
-                    key = derive_data_key(cloud._access_token, client._app_key)
-                    data = cloud._make_general_data()
-                    data.update(order=aes_encrypt(wrap_frame(command.tobytes()), key),
-                                funId="0000", applianceId=str(aid))
-                    response = await asyncio.wait_for(
-                        cloud._api_request(endpoint=_ENDPOINT, data=data, raise_for_error=True),
-                        args.timeout)
-                    if response is None:
-                        result = {"status": "empty_api_result"}
-                    elif not response.get("reply"):
-                        result = {"status": "missing_reply"}
-                    else:
-                        raw = unwrap_reply(aes_decrypt(response["reply"], key))
-                        decoded = ac.Response.construct(raw)
-                        result = {"status": "ok", **response_info(decoded)}
+                    decoded = await asyncio.wait_for(send(command), args.timeout)
+                    result = {"status": "ok" if isinstance(decoded, expected)
+                              else "unexpected_response", **response_info(decoded)}
                 except Exception as exc:
-                    result = {"status": "error", "error_type": type(exc).__name__}
-                    code = getattr(exc, "code", None)
-                    if isinstance(code, int):
-                        result["cloud_error_code"] = code
+                    result = failure_info(exc)
                 result["elapsed_seconds"] = round(time.monotonic() - start, 2)
                 return result
 
-            checks = {"state_1": await check(ac.GetStateCommand())}
+            checks = {"state_1": await check(ac.GetStateCommand(), ac.StateResponse)}
             if checks["state_1"]["status"] == "ok":
                 await asyncio.sleep(args.delay)
-                checks["state_2"] = await check(ac.GetStateCommand())
+                checks["state_2"] = await check(ac.GetStateCommand(), ac.StateResponse)
                 if checks["state_2"]["status"] == "ok":
                     await asyncio.sleep(args.delay)
-                    checks["group_4"] = await check(ac.GetGroupDataCommand(4))
+                    checks["group_4"] = await check(ac.GetGroupDataCommand(4), ac.Group4Response)
                     await asyncio.sleep(args.delay)
-                    checks["state_3"] = await check(ac.GetStateCommand())
+                    checks["state_3"] = await check(ac.GetStateCommand(), ac.StateResponse)
+            exit_code = finish_report(checks, "state_1", "state_3")
             print(json.dumps(checks, indent=2))
-            return 0 if checks["state_1"]["status"] == "ok" else 2
+            return exit_code
 
         report = {"library_versions": {
             name: importlib.metadata.version(name)
@@ -364,15 +420,14 @@ async def run(args):
                             else:
                                 extra_status = response_info(extra)
                         except Exception as exc:
-                            extra_status = type(exc).__name__
+                            extra_status = failure_info(exc)
                     report["capabilities"] = {"status": "ok", "additional_status": extra_status,
                                               "values": values}
                 else:
                     report["capabilities"] = {"status": "no_reply" if first is None else "unexpected_response",
                                               **response_info(first), "values": {}}
             except Exception as exc:
-                report["capabilities"] = {"status": "failed", "error_type": type(exc).__name__,
-                                          "values": {}}
+                report["capabilities"] = failure_info(exc)
         else:
             report["capabilities"] = {"status": "library_unsupported", "values": {}}
 
@@ -446,8 +501,9 @@ async def run(args):
         await asyncio.sleep(args.delay)
         report["state_after"] = await probe_command(
             send, ac.GetStateCommand(), ac.StateResponse, STATE, args.timeout)
+        exit_code = finish_report(report)
         print(json.dumps(report, indent=2, ensure_ascii=False))
-        return 0 if report["state"]["status"] == "ok" else 2
+        return exit_code
     finally:
         await client.close()
 

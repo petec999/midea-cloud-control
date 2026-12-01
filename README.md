@@ -86,12 +86,18 @@ is never automatically repeated. The basic state response does not prove
 that these commands are supported by every device.
 
 Polling is configurable per appliance (30–300 seconds). Reads may reconnect
-once after a failure, with a 120-second reconnect cooldown. Writes are not
-automatically retried. The read/merge/write transaction is serialized per
+once after a failure, with a 120-second reconnect cooldown. The client does not
+retry write transactions; the underlying cloud library may retry individual
+HTTP requests. The read/merge/write transaction is serialized per
 client, not across independent installations or the vendor app.
 
 Advanced compressor, energy and defrost requests returned no reply on the
 tested cloud-connected appliance; these are not enabled in this build.
+
+The [vendor Lua and cloud telemetry audit](docs/telemetry-audit.md) records
+which paths were actually inspected and tested. A failed final basic-state
+check makes a diagnostic run inconclusive; it is not proof that an appliance
+lacks the optional measurements.
 
 ### Offline regression tests
 
@@ -118,11 +124,12 @@ python tools/probe.py set   --user EMAIL --password PW --id APPLIANCE_ID --temp 
 
 Do not commit credentials, access tokens, appliance identifiers or captured authentication responses. Command-line passwords can be visible in shell history and process listings; use a dedicated test environment and avoid sharing command output containing secrets.
 
-## Extended read-only diagnostic probe (experimental)
+## Extended diagnostic probe (read-only by default, experimental)
 
 Use the probe to discover what the appliance and its cloud relay actually support.
-No setting changes, write commands, raw frames or credentials are included in the
-JSON report. Run from a local Linux terminal with Python 3.10+:
+The default run only sends reads and omits credentials and raw reply frames from
+its JSON report. Existing write-test flags are opt-in. Run from a local Linux
+terminal with Python 3.10+:
 
 ```bash
 git clone https://github.com/petec999/midea-cloud-control.git
@@ -145,6 +152,17 @@ Group 4 reports both energy encodings; neither should be assumed correct until
 compared with a known meter. A successful response is not proof every field is
 valid; zero and null have different meanings. A failed query does not prove
 the hardware lacks that capability. Do not run this continuously.
+
+The default run and `--transport-check` require both initial and final basic
+state checks to succeed. Otherwise the report is `inconclusive` and the script
+exits with code 2, while preserving any measurements it did receive. Exit code 0
+means the state controls passed; optional group queries can still have failed.
+`--state-only` requires an actual state response. The updated diagnostic paths
+distinguish empty API results, missing replies, exposed cloud errors, timeouts,
+decoding errors and unexpected response types. The cloud library can still
+hide some underlying errors behind an empty result, so `empty_api_result` does
+not establish the cause. See the [audit](docs/telemetry-audit.md) for the scope
+and remaining limits.
 
 The probe is experimental; cloud/device compatibility must be confirmed on
 real hardware. It does not install or change the Home Assistant integration.
