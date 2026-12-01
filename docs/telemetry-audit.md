@@ -420,14 +420,21 @@ Primary implementation references are the pinned
 [local transport](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/lan.py)
 and [NetHome Plus token lookup](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/cloud.py).
 
-### Additional source-specific cloud queries: implemented, awaiting live trials
+### Additional source-specific cloud queries: six live trials
 
 The next review found six explicitly defined read variants that differ from
-the completed trials. They are implemented in the existing bounded comparison
-worker and covered by offline tests. **No live result for these six variants
-is claimed here.** The installed four-action layout can be upgraded from its
-previous thirteen-variant allowlist to nineteen variants; it does not gain a
-general terminal, updater or arbitrary-frame interface.
+the earlier trials. After the owner installed revision
+`a9a03153c11c88bbd0b35a77fe8547cd84adfbb8`, each variant was tested exactly once
+on 2026-12-01, from `12:49:05.361702` to `12:51:40.725779` UTC
+(13:49:05–13:51:40 Europe/Warsaw). The order was `state_uart` →
+`group1_homekit` → `group4_uart` → `group4_iobroker` → `group4_nodered` →
+`capabilities_nodered`. **The UART state format worked through the cloud relay;
+the other five optional reads returned cloud `3176`.**
+
+The four-action layout was upgraded from its previous thirteen-variant
+allowlist to nineteen variants. It retains the bounded worker and offline
+fixture/transport tests, without a general terminal, updater or arbitrary-frame
+interface.
 
 | Variant | Exact source difference | Intended reply |
 | --- | --- | --- |
@@ -438,9 +445,40 @@ general terminal, updater or arbitrary-frame interface.
 | `group4_nodered` | node-mideahvac, body 7 bytes; exact compact query with message version 3 | C1 group 4 |
 | `capabilities_nodered` | node-mideahvac, body `B5 01 11` plus CRC; message version 3 | B5 declarations |
 
+| Variant | Middle-query result | Surrounding default C0 controls |
+| --- | --- | --- |
+| `state_uart` | 1/1 successful C0, 19-byte payload, 0.572 seconds | 2/2 successful |
+| `group1_homekit` | 0/1; cloud `3176` | 2/2 successful |
+| `group4_uart` | 0/1; cloud `3176` | 2/2 successful |
+| `group4_iobroker` | 0/1; cloud `3176` | 2/2 successful |
+| `group4_nodered` | 0/1; cloud `3176` | 2/2 successful |
+| `capabilities_nodered` | 0/1; cloud `3176` | 2/2 successful |
+
+The six sequences made **18 diagnostic AC reads**: 12/12 default C0 controls
+and the UART state query succeeded, giving **13/13 successful C0 reads**;
+the four C1 queries and one B5 query failed. All 13 C0 responses had a
+19-byte payload, AA message version 0, message type `03` and a 31-byte complete
+AA frame. The five failed middle queries completed in 9.546–9.554 seconds.
+No session error `3106` occurred in these trial reports. These query counts
+exclude production setup reads and ordinary polling.
+
+The production integration was reloaded and a fresh report verified after
+each of the six trials: **6/6 restorations verified**. The inspected Core log
+window from 12:48:00 to 12:52:00 UTC contained no Midea records; warning counts
+were unchanged from their 12:15:57 UTC reference. This observation is limited
+to that log window and those restoration checks, not a claim about a later
+final device state.
+
+This batch confirms compatibility of the tested UART basic-state frame with
+this cloud path. It does not establish support for all UART queries. No new
+physical telemetry or capability declarations were obtained. The controlled
+failures do not identify whether the cloud relay, Wi-Fi module or appliance
+firmware withheld the expected reply, and do not prove the absence of the
+corresponding hardware sensors.
+
 All six have AA message type `03` and use the existing selected-account
 `/transparent/send/new` relay, between default C0 controls. The UART status
-variant first checks whether the different header/frame style can reach the
+variant checked whether the different header/frame style could reach the
 ordinary state path. Every named variant has a fixed reply family and, for
 C1, a fixed group. An unsolicited C0 response cannot be counted as a
 successful power or service-data read. The worker preserves raw group-4
@@ -452,8 +490,9 @@ and [`Frame.cpp`](https://github.com/dudanov/MideaUART/blob/eeea6c3e9b4474f06705
 The HomeKit query follows
 [`GroupDataQuery`](https://github.com/citi94/midea-homekit-dongle/blob/911e20f423d955fedfa0cd99a5bd89ac9f5415e1/src/main.cpp).
 Those sources use the serial interface. Their inner-frame layouts are
-specific evidence for a new comparison, but their serial success does not
-establish that this appliance's cloud relay accepts the same frames.
+specific evidence for these comparisons. The live result now establishes
+cloud compatibility for the tested state frame; serial success alone does not
+establish cloud compatibility for the service or power queries.
 
 The ioBroker implementation is pinned to
 [`refreshPowerUsage`](https://github.com/TA2k/ioBroker.midea/blob/465d738e489d1128d8ecfe327ea5461259784f04/lib/midea/devices/ac.js)
@@ -482,10 +521,11 @@ different app-account classes; an outdoor-unit telemetry project uses a
 separate physical bus. None of those findings changes the selected NetHome
 Plus account or supplies a cloud-readable compressor-frequency measurement.
 
-No additional credential lookup, app/region fallback, B0 control or broad
-property scan is part of this batch. The meaningful next evidence is an actual
-matching C1/B5 reply with working surrounding controls. New measurements must
-be validated before they become production sensors or COP inputs.
+No additional LAN token/key lookup, app/region fallback, LAN attempt,
+device-setting command or broad property scan was performed in this batch.
+The meaningful next evidence remains an actual matching C1/B5 reply with
+working surrounding controls. New measurements must be validated before they
+become production sensors or COP inputs.
 
 ## Primary comparison sources
 

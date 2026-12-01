@@ -319,13 +319,22 @@ and LAN discovery trials. The selected appliance answered V3 discovery, but
 the tested NetHome Plus credential request failed before local authentication;
 no local AC measurements have yet been obtained.
 
-The six UART/HomeKit/ioBroker/Node-RED comparison variants have offline
-fixture and transport tests, but no live result is recorded yet. Their
-upstream projects use local or serial transports. Sending those exact inner
-query layouts through the working cloud relay is a separate compatibility
-experiment, not established support. Updating the worker requires rerunning
-the pinned installer from the HA terminal; existing actions cannot download
-or execute arbitrary replacement code.
+The six UART/HomeKit/ioBroker/Node-RED comparison variants were each tested
+once after revision `a9a03153c11c88bbd0b35a77fe8547cd84adfbb8` was installed.
+The trials ran on 2026-12-01 at 12:49:05–12:51:40 UTC
+(13:49:05–13:51:40 Europe/Warsaw). **The UART state query succeeded**, returning
+the existing C0 state with a 19-byte payload in 0.572 seconds. The other five
+middle queries returned cloud `3176`; all 12 surrounding default C0 controls
+succeeded, with no `3106` in the six trial reports. The integration was restored
+and a fresh report verified after every trial.
+
+This establishes cloud compatibility for the tested UART state format only.
+No additional physical telemetry or capability declarations were obtained.
+The five failures do not identify which layer withheld a reply or prove that
+the appliance lacks the corresponding sensors. The [audit](docs/telemetry-audit.md)
+records the counts, timings and bounded log observation. Updating the worker
+requires rerunning the pinned installer from the HA terminal; existing actions
+cannot download or execute arbitrary replacement code.
 
 Local discovery sends one standard discovery datagram to each of the two
 documented UDP ports and listens briefly. It does not scan address ranges.
