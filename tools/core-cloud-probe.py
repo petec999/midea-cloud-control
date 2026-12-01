@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one fixed, bounded read-only diagnostic from the Home Assistant Core.
 
-Only three positional modes are accepted. There are no command, account,
+Only seven fixed positional modes are accepted. There are no command, account,
 device-ID, host or password arguments. Reports contain decoded measurements
 and safe failure categories; authentication stays inside the local process.
 """
@@ -34,6 +34,14 @@ MODES = {
     "baseline_long": (15, ("state_before", "state_middle", "state_after")),
     "group1": (2, ("state_before", "group1", "state_after")),
 }
+COMPARISON_VARIANTS = {
+    "state_lua": "state",
+    "group1_compact": "group1",
+    "group4_lua": "group4",
+    "group4_compact": "group4",
+}
+MODES.update({variant: (2, ("state_before", variant, "state_after"))
+              for variant in COMPARISON_VARIANTS})
 AUTH_FAILURE_CODES = frozenset((3101, 3102, 3106, 3144, 3201, 3301, 7610, 65027))
 AUTH_FAILURE_HTTP_STATUSES = frozenset((401, 403, 429))
 AUTH_FAILURE_STATUSES = frozenset((
@@ -125,7 +133,22 @@ def finish_report(report):
         "attempted": sum(item.get("attempted", False) for item in state_rows),
         "successful": sum(item["status"] == "ok" for item in state_rows),
     }
-    if report["mode"] == "group1":
+    if report["mode"] in COMPARISON_VARIANTS:
+        middle = report["results"][1]
+        status = middle["status"]
+        report["optional_probe"] = {
+            "query_variant": report["mode"], "query": middle["query"],
+            "status": status,
+            "observation": ("decoded" if status == "ok" else "skipped" if
+                            status.startswith("skipped") or status == "not_run"
+                            else "no_decoded_reply"),
+        }
+        report["comparison_observation"] = report["optional_probe"]["observation"]
+        report["middle_status"] = status
+        # A successful pair of controls and a successful optional read are
+        # deliberately reported separately, including for a middle Lua C0.
+        completed = controls_passed
+    elif report["mode"] == "group1":
         status = report["results"][1]["status"]
         report["group1_observation"] = (
             "decoded" if status == "ok" else "skipped" if status.startswith("skipped")
@@ -137,6 +160,25 @@ def finish_report(report):
         report["baseline_stability"] = "stable" if completed else "inconclusive"
     report["status"] = "completed" if completed else "inconclusive"
     report["finished_at"] = now()
+
+
+async def read_group4_once(client, identifier, command, expected, raw_measurements,
+                           helpers, stage):
+    """Keep only typed group-4 byte fields, with no guessed physical units."""
+    started_at = now()
+    try:
+        response = await asyncio.wait_for(client.send_read(identifier, command), REQUEST_SECONDS)
+        if type(response) is not expected:
+            result = {"status": "no_reply" if response is None else "unexpected_response", "values": {}}
+        else:
+            values = raw_measurements(response)
+            result = {"status": "ok" if values else "no_decoded_values", "values": values,
+                      "response_id": int(response.id), "payload_length": len(response.payload)}
+    except Exception as exc:
+        result = helpers.safe_error(exc, stage)
+    result.update(started_at=started_at, finished_at=now(),
+                  measurement_validation="not_performed", units="unverified")
+    return result
 
 
 async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None):
@@ -151,7 +193,7 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
         "request_timeout_seconds": REQUEST_SECONDS,
         "maximum_runtime_seconds": MAX_RUNTIME_SECONDS,
         "requested_sequence": list(sequence), "device_reads_attempted": 0,
-        "results": [{"step": step, "query": "group1" if step == "group1" else "state",
+        "results": [{"step": step, "query": COMPARISON_VARIANTS.get(step, "group1" if step == "group1" else "state"),
                      "status": "not_run", "attempted": False, "values": {}}
                     for step in sequence],
     }
@@ -159,11 +201,29 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
     client = None
     stage = "lock"
     active_index = None
+    variant_command = None
+    raw_measurements = None
     try:
         descriptor = acquire_lock(config_dir)
         stage = "dependencies"
         helpers = load_helpers() if helpers is None else helpers
         ac, report["library_versions"] = library_preflight()
+        if mode in COMPARISON_VARIANTS:
+            from cloud_new_transport import KnownReadCommand, raw_group4_measurements
+            variant_command = KnownReadCommand(mode)
+            raw_measurements = raw_group4_measurements
+            if COMPARISON_VARIANTS[mode] == "group4" and not isinstance(getattr(ac, "Group4Response", None), type):
+                raise LibraryUnsupported
+            report.update(query_variant=mode, source_shape=variant_command.source_shape,
+                          request_length=variant_command.request_length)
+            for index, row in enumerate(report["results"]):
+                row["query_variant"] = mode if index == 1 else "state_default"
+                row["source_shape"] = variant_command.source_shape if index == 1 else "msmart_ng_state"
+            middle = report["results"][1]
+            if middle["query"] in ("group1", "group4"):
+                middle["measurement_validation"] = "not_performed"
+            if middle["query"] == "group4":
+                middle["units"] = "unverified"
         if client_factory is None:
             from cloud_new_transport import NewCloudClient
             client_factory = NewCloudClient
@@ -187,7 +247,8 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                 if index:
                     stage = "delay"
                     await asyncio.sleep(delay)
-                if step == "group1" and report["results"][0]["status"] != "ok":
+                optional = step == "group1" or step in COMPARISON_VARIANTS
+                if optional and report["results"][0]["status"] != "ok":
                     report["results"][index]["status"] = "skipped_initial_control_failed"
                     continue
                 stage = step
@@ -195,13 +256,19 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None)
                 report["device_reads_attempted"] += 1
                 report["results"][index]["attempted"] = True
                 report["results"][index]["started_at"] = now()
-                group = step == "group1"
-                result = await helpers.read_once(
-                    client, identifier,
-                    ac.GetGroupDataCommand(1) if group else ac.GetStateCommand(),
-                    ac.Group1Response if group else ac.StateResponse,
-                    helpers.GROUP1_FIELDS if group else helpers.STATE_FIELDS,
-                    REQUEST_SECONDS, step)
+                query = report["results"][index]["query"]
+                group = query == "group1"
+                command = variant_command if step in COMPARISON_VARIANTS else (
+                    ac.GetGroupDataCommand(1) if group else ac.GetStateCommand())
+                if query == "group4":
+                    result = await read_group4_once(
+                        client, identifier, command, ac.Group4Response, raw_measurements, helpers, step)
+                else:
+                    result = await helpers.read_once(
+                        client, identifier, command,
+                        ac.Group1Response if group else ac.StateResponse,
+                        helpers.GROUP1_FIELDS if group else helpers.STATE_FIELDS,
+                        REQUEST_SECONDS, step)
                 report["results"][index].update(result)
                 if group:
                     report["results"][index]["measurement_validation"] = "not_performed"

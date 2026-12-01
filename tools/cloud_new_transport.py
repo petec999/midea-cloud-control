@@ -2,7 +2,8 @@
 
 Protocol reference: https://github.com/veghadam/midea-cloud-cli/blob/
 4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py
-Only the cloud framing/crypto is adapted; AC queries and decoding use msmart-ng.
+Only the cloud framing/crypto is adapted; decoding uses msmart-ng. Device reads
+are restricted to the existing msmart queries and four fixed query layouts.
 No device-control API is implemented. No request is automatically retried.
 
 The protocol reference is distributed under the following license:
@@ -32,10 +33,13 @@ SOFTWARE.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import json
 import math
+import secrets
+from types import MappingProxyType
 from urllib.parse import unquote_plus, urlencode
 
 import aiohttp
@@ -70,6 +74,23 @@ SAFE_STAGES = frozenset({
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_ENVELOPE_BYTES = 4096
 
+# Independent query-layout implementation, not a copy of the vendor Lua.
+# Padded layouts: tools/probe-all.py --vendor-frames at repository commit
+# 2c3c3278d4d43f9086d3c16c9866fc18682a3ef5. The reviewed private vendor archive
+# is identified only by SHA-256 (source and device identifiers are not shipped):
+# 743166dc471f1119a51293a2797bd135b84f8ee77590d812e68a81ef8f5f998d.
+# Compact layouts: midea-lan/midea-local, commit
+# 3a44bc5c6a67e26d64690ffed3fb421830eaf336, devices/ac/message.py,
+# MessageGroupDataQuery; independently matched by wuwentao/midea-lan commit
+# 3d968ab1351e13b3efe5974baf5b30799ad4ea06 and TestGroupOneQuery.
+# Tuple entries are (fixed prefix, complete body length including CRC).
+_KNOWN_READ_LAYOUTS = MappingProxyType({
+    "state_lua": (bytes.fromhex("418100ff"), 22),
+    "group1_compact": (bytes.fromhex("412101410001"), 7),
+    "group4_lua": (bytes.fromhex("41210144"), 22),
+    "group4_compact": (bytes.fromhex("412101440001"), 7),
+})
+
 
 class NewCloudError(Exception):
     """Only fixed categories and numeric codes are safe for probe reports."""
@@ -83,6 +104,75 @@ class NewCloudError(Exception):
                            ("http_status", http_status)):
             if type(value) is int and abs(value) <= 1_000_000_000:
                 self.details[key] = value
+
+
+@dataclass(frozen=True, slots=True)
+class KnownReadCommand:
+    """Select one fixed read layout; never carry caller-supplied frame bytes."""
+
+    variant: str
+
+    def __post_init__(self):
+        if type(self.variant) is not str or self.variant not in _KNOWN_READ_LAYOUTS:
+            raise ValueError("Unsupported read variant")
+
+    @property
+    def source_shape(self):
+        return "lua_body_22" if _KNOWN_READ_LAYOUTS[self.variant][1] == 22 else "compact_body_7"
+
+    @property
+    def request_length(self):
+        return 11 + _KNOWN_READ_LAYOUTS[self.variant][1]
+
+    def tobytes(self):
+        """For offline inspection only; send_read rebuilds the frame itself."""
+        return _known_read_frame(self.variant)
+
+
+def _query_crc8(data):
+    """Dallas/Maxim CRC-8 used by the reviewed read-query layouts."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x8C if crc & 1 else 0)
+    return crc
+
+
+def _known_read_frame(variant):
+    # Validate again at the transport boundary, including objects modified with
+    # object.__setattr__. No caller byte strings, properties or encoders are used.
+    if type(variant) is not str or variant not in _KNOWN_READ_LAYOUTS:
+        raise NewCloudError("read_not_allowed", stage="read_guard")
+    prefix, body_length = _KNOWN_READ_LAYOUTS[variant]
+    body = bytearray(body_length)
+    body[:len(prefix)] = prefix
+    if body_length == 22:
+        body[-2] = 1 + secrets.randbelow(254)
+    body[-1] = _query_crc8(body[:-1])
+    packet = bytearray([0xAA, 10 + body_length, 0xAC, 0, 0, 0, 0, 0, 0, 3])
+    packet.extend(body)
+    packet.append((-sum(packet[1:])) & 0xFF)
+    return bytes(packet)
+
+
+def raw_group4_measurements(response):
+    """Return only selected group-4 bytes/integers, without inferred units."""
+    if type(response) is not ac.Group4Response:
+        raise ValueError("Expected a decoded group 4 response")
+    payload = response.payload
+    if (type(payload) is not bytes or len(payload) < 19 or payload[0] != 0xC1
+            or payload[3] & 15 != 4):
+        raise ValueError("Invalid group 4 payload")
+    total, current, power = payload[4:8], payload[12:16], payload[16:19]
+    return {
+        "total_energy_bytes_be": list(total),
+        "total_energy_raw_be32": int.from_bytes(total, "big"),
+        "current_energy_bytes_be": list(current),
+        "current_energy_raw_be32": int.from_bytes(current, "big"),
+        "power_bytes_be": list(power),
+        "power_raw_be24": int.from_bytes(power, "big"),
+    }
 
 
 def _numeric_code(value):
@@ -191,7 +281,8 @@ def _decode_response(data):
     if data[10] == 0xC0 and payload_length < 17:
         raise NewCloudError("invalid_frame", stage="protocol")
     if data[10] == 0xC1 and (payload_length < 4 or
-                            (data[13] & 15 == 1 and payload_length < 15)):
+                            (data[13] & 15 == 1 and payload_length < 15) or
+                            (data[13] & 15 == 4 and payload_length < 19)):
         raise NewCloudError("invalid_frame", stage="protocol")
     try:
         return ac.Response.construct(data)
@@ -201,7 +292,7 @@ def _decode_response(data):
 
 
 class NewCloudClient:
-    """One fixed-region session, with only C0 and group-1 device reads exposed."""
+    """One fixed-region session with allowlisted C0, group-1 and group-4 reads."""
 
     def __init__(self, account, password, cloud_name="NetHome Plus",
                  region="global", timeout=20):
@@ -340,10 +431,15 @@ class NewCloudClient:
     async def send_read(self, appliance_id, command):
         # Rebuild allowlisted queries, so modified attributes or a monkeypatched
         # instance method cannot turn an accepted query object into a write.
+        variant = None
         if type(command) is ac.GetStateCommand:
             query = ac.GetStateCommand()
         elif type(command) is ac.GetGroupDataCommand and type(command._group) is int and command._group == 1:
             query = ac.GetGroupDataCommand(1)
+        elif type(command) is KnownReadCommand:
+            variant = command.variant
+            if type(variant) is not str or variant not in _KNOWN_READ_LAYOUTS:
+                raise NewCloudError("read_not_allowed", stage="read_guard")
         else:
             raise NewCloudError("read_not_allowed", stage="read_guard")
         if not self._session_id or self._key is None or self._iv is None:
@@ -353,7 +449,7 @@ class NewCloudClient:
             raise NewCloudError("appliance_not_listed", stage="read_guard")
         if self._appliances[aid]["type"] != 0xAC:
             raise NewCloudError("unsupported_appliance", stage="read_guard")
-        frame = query.tobytes()
+        frame = _known_read_frame(variant) if variant is not None else query.tobytes()
         if frame[9] != 3 or frame[10] != 0x41:
             raise NewCloudError("read_not_allowed", stage="read_guard")
         self._message_id = (self._message_id + 1) & 0xFFFFFFFF

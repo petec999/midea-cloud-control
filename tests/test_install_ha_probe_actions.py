@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from jinja2 import Environment, StrictUndefined
+
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 spec = importlib.util.spec_from_file_location("install_ha_probe_actions", TOOLS / "install-ha-probe-actions.py")
@@ -79,13 +81,118 @@ class InstallerTests(unittest.TestCase):
         path.write_bytes(data)
         self.assertEqual(installer.plan_configuration(self.base), (path, data, True))
 
-    def test_three_commands_are_static_and_use_core_python(self):
+    def test_three_original_commands_remain_static_and_one_compare_is_added(self):
         text = installer.render_block(root=True)
         self.assertNotIn('{{', text)
         self.assertNotIn('-I ', text)
-        for mode, name in zip(installer.MODES, installer.COMMANDS):
+        for mode, name in zip(installer.MODES, installer.LEGACY_COMMANDS):
             self.assertIn(f'{name}: "python3 -E -s {installer.CORE_SCRIPT} {mode}"', text)
-        self.assertEqual(len([line for line in text.splitlines() if 'python3 ' in line]), 3)
+        self.assertEqual(len([line for line in text.splitlines() if 'python3 ' in line]), 4)
+        self.assertEqual(text.count('midea_cloud_probe_compare:'), 1)
+
+    def test_compare_template_renders_only_literals_for_allowed_or_hostile_inputs(self):
+        template = Environment(undefined=StrictUndefined).from_string(installer.COMPARE_ARGUMENT)
+        for value in installer.COMPARE_VARIANTS:
+            self.assertEqual(template.render(variant=value), value)
+        for value in ('group1', 'state_lua; touch /tmp/unwanted', '$(whoami)', '`id`',
+                      'group4_lua\nother', '{{7*7}}', '"; python3 -c bad', '', None, 123, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(template.render(variant=value), 'invalid_variant')
+        self.assertEqual(template.render(), 'invalid_variant')
+
+    def test_exact_legacy_blocks_upgrade_in_supported_locations(self):
+        for root, indent in ((True, ''), (False, '  ')):
+            with self.subTest(root=root):
+                prefix = '# keep header\n' + ('' if root else 'shell_command:\n  old: "keep"\n')
+                legacy = installer.render_block(indent, root=root, legacy=True)
+                original = prefix + legacy + 'automation: !include automations.yaml\n'
+                self.main.write_text(original)
+                path, data, managed = installer.plan_configuration(self.base)
+                self.assertTrue(managed)
+                self.assertEqual(path, self.main)
+                self.assertEqual(data.decode(), original.replace(legacy, installer.render_block(indent, root=root)))
+                self.assertEqual(self.main.read_text(), original)
+                self.assertEqual(installer.owned_command_names(self.main, base=self.base), set(installer.LEGACY_COMMANDS))
+        included = self.base / 'commands.yaml'
+        included.write_text('old: "keep"\n' + installer.render_block(legacy=True))
+        self.main.write_text('shell_command: !include commands.yaml\n')
+        path, data, managed = installer.plan_configuration(self.base)
+        self.assertEqual(path, included)
+        self.assertTrue(managed)
+        self.assertEqual(data.decode(), 'old: "keep"\n' + installer.render_block())
+        directory = self.base / 'commands'
+        directory.mkdir()
+        target = directory / 'midea_cloud_probe_actions.yaml'
+        target.write_text(installer.render_block(legacy=True))
+        self.main.write_text('shell_command: !include_dir_merge_named commands\n')
+        self.assertEqual(installer.plan_configuration(self.base), (target, installer.render_block().encode(), True))
+
+    def test_locally_changed_legacy_block_is_not_upgraded(self):
+        original = installer.render_block(root=True, legacy=True).replace('baseline_short"', 'different"')
+        self.main.write_text(original)
+        self.assert_error('managed_changed', installer.plan_configuration, self.base)
+        self.assertEqual(self.main.read_text(), original)
+
+    def test_compare_name_conflict_is_found_beside_legacy_block(self):
+        self.main.write_text(installer.render_block(root=True, legacy=True) +
+                             '  midea_cloud_probe_compare: "unrelated command"\n')
+        self.assert_error('command_conflict', installer.plan_configuration, self.base)
+
+    def test_existing_install_upgrade_updates_manifest_and_rolls_back_failed_reload(self):
+        for fail_reload in (False, True):
+            with self.subTest(fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                main = base / 'configuration.yaml'
+                old_config = '# keep original\n' + installer.render_block(root=True, legacy=True)
+                main.write_text(old_config)
+                directory = base / 'midea-diagnostics' / 'core-actions'
+                directory.mkdir(parents=True, mode=0o700)
+                old_sources = {name: b'# old installed source\n' for name in installer.SOURCE_FILES}
+                new_sources = {name: b'# new installed source\n' for name in installer.SOURCE_FILES}
+                for name, data in old_sources.items():
+                    (directory / name).write_bytes(data)
+                manifest = {'owner': installer.OWNER, 'revision': 'a' * 40,
+                            'configuration': 'configuration.yaml',
+                            'files': {name: installer.sha256(data) for name, data in old_sources.items()}}
+                old_manifest = json.dumps(manifest).encode()
+                (directory / installer.MANIFEST).write_bytes(old_manifest)
+                api = Mock()
+                previous = {'reload', 'haierpi_adaptive_logs'} | set(installer.LEGACY_COMMANDS)
+                api.commands.side_effect = [previous, previous if fail_reload else previous | {installer.COMPARE_NAME}]
+                if fail_reload:
+                    api.reload.side_effect = [installer.InstallError('api_unreachable'), None]
+                with patch.object(installer, 'LocalAPI', return_value=api), \
+                        patch.object(installer, 'download_sources', return_value=new_sources), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    args = SimpleNamespace(ha_config=str(base), revision='b' * 40)
+                    if fail_reload:
+                        self.assert_error('api_unreachable', installer.run, args)
+                    else:
+                        self.assertEqual(installer.run(args), 0)
+                if fail_reload:
+                    self.assertEqual(main.read_text(), old_config)
+                    self.assertEqual((directory / installer.MANIFEST).read_bytes(), old_manifest)
+                    for name, data in old_sources.items():
+                        self.assertEqual((directory / name).read_bytes(), data)
+                    self.assertEqual(api.reload.call_count, 2)
+                else:
+                    updated = json.loads((directory / installer.MANIFEST).read_bytes())
+                    self.assertEqual(updated['revision'], 'b' * 40)
+                    self.assertEqual(updated['action_schema_version'], 2)
+                    self.assertEqual(updated['commands'], list(installer.COMMANDS))
+                    self.assertEqual(main.read_text(), '# keep original\n' + installer.render_block(root=True))
+                    for name, data in new_sources.items():
+                        self.assertEqual((directory / name).read_bytes(), data)
+
+    def test_registered_compare_action_is_not_claimed_by_a_legacy_block(self):
+        self.main.write_text(installer.render_block(root=True, legacy=True))
+        api = Mock()
+        api.commands.return_value = {'reload'} | set(installer.COMMANDS)
+        with patch.object(installer, 'LocalAPI', return_value=api), \
+                patch.object(installer, 'download_sources') as download:
+            self.assert_error('command_conflict', installer.run,
+                              SimpleNamespace(ha_config=str(self.base), revision='a' * 40))
+        download.assert_not_called()
 
     def test_conflicts_edited_markers_and_duplicate_roots_are_refused(self):
         cases = [

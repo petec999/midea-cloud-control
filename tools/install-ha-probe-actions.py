@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Install three fixed, read-only Midea diagnostic actions in Home Assistant.
+"""Install four bounded, read-only Midea diagnostic actions in Home Assistant.
 
 Run once in the Advanced SSH & Web Terminal app. This installer never runs a
 Midea test. It preserves existing YAML text, checks the configuration, reloads
-shell_command and verifies all existing commands plus the three new commands.
+shell_command and verifies all existing commands plus the diagnostic commands.
 Only explicitly recognized YAML layouts are edited; ambiguous layouts stop
 before any configuration is written.
 """
@@ -28,8 +28,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 REPOSITORY = "petec999/midea-cloud-control"
 SOURCE_FILES = ("core-cloud-probe.py", "cloud_new_transport.py", "probe-cloud-new.py")
 MODES = ("baseline_short", "baseline_long", "group1")
-COMMANDS = tuple(f"midea_cloud_probe_{mode}" for mode in MODES)
+LEGACY_COMMANDS = tuple(f"midea_cloud_probe_{mode}" for mode in MODES)
+COMPARE_NAME = "midea_cloud_probe_compare"
+COMPARE_VARIANTS = ("state_lua", "group1_compact", "group4_lua", "group4_compact")
+COMMANDS = LEGACY_COMMANDS + (COMPARE_NAME,)
 CORE_SCRIPT = "/config/midea-diagnostics/core-actions/core-cloud-probe.py"
+# Only fixed literals are emitted. Never put the supplied `variant` itself in
+# the command text: an unknown/missing value must fail the worker CLI whitelist.
+COMPARE_ARGUMENT = ''.join(
+    "{% " + ("if" if index == 0 else "elif") + " variant | default('') == '" + value + "' %}" + value
+    for index, value in enumerate(COMPARE_VARIANTS)
+) + "{% else %}invalid_variant{% endif %}"
 BEGIN = "# BEGIN MIDEA CLOUD PROBE ACTIONS (managed)"
 END = "# END MIDEA CLOUD PROBE ACTIONS (managed)"
 OWNER = "midea-cloud-control/ha-probe-actions/v1"
@@ -177,13 +186,15 @@ def within_config(base, relative):
     return target
 
 
-def render_block(indent="", *, root=False, newline="\n"):
+def render_block(indent="", *, root=False, newline="\n", legacy=False):
     body_indent = "  " if root else indent
     lines = [indent + BEGIN]
     if root:
         lines.append("shell_command:")
-    for mode, name in zip(MODES, COMMANDS):
+    for mode, name in zip(MODES, LEGACY_COMMANDS):
         lines.append(f'{body_indent}{name}: "python3 -E -s {CORE_SCRIPT} {mode}"')
+    if not legacy:
+        lines.append(f'{body_indent}{COMPARE_NAME}: "python3 -E -s {CORE_SCRIPT} {COMPARE_ARGUMENT}"')
     lines.append(indent + END)
     return newline.join(lines) + newline
 
@@ -201,14 +212,33 @@ def existing_managed_block(text, *, path=None, base=None):
     start, end = starts[0], ends[0] + 1
     indent = lines[start][:len(lines[start]) - len(lines[start].lstrip(" "))]
     observed = "".join(lines[start:end]).replace("\r\n", "\n")
-    candidates = [render_block(indent)]
+    candidates = [render_block(indent, legacy=legacy) for legacy in (False, True)]
     if not indent:
-        candidates.append(render_block(root=True))
+        candidates.extend(render_block(root=True, legacy=legacy) for legacy in (False, True))
     if observed not in candidates:
         raise config_error("managed_changed", path=path, base=base, line=start + 1, reason="managed_block")
     outside = "".join(lines[:start] + ['\n'] * (end - start) + lines[end:])
     check_command_conflicts(outside, path=path, base=base)
     return start, end
+
+
+def upgrade_managed_block(text, managed):
+    """Replace only an exact recognized v1/v2 block, preserving its surroundings."""
+    start, end = managed
+    lines = text.splitlines(keepends=True)
+    indent = lines[start][:len(lines[start]) - len(lines[start].lstrip(' '))]
+    root = lines[start + 1].rstrip('\r\n') == 'shell_command:'
+    newline = '\r\n' if '\r\n' in ''.join(lines[start:end]) else '\n'
+    return ''.join(lines[:start]) + render_block(indent, root=root, newline=newline) + ''.join(lines[end:])
+
+
+def owned_command_names(path, *, base):
+    text = config_text(path, base=base)
+    managed = existing_managed_block(text, path=path, base=base)
+    if managed is None:
+        return set()
+    block = ''.join(text.splitlines(keepends=True)[managed[0]:managed[1]])
+    return set(LEGACY_COMMANDS) | ({COMPARE_NAME} if f'{COMPARE_NAME}:' in block else set())
 
 
 def check_command_conflicts(text, *, path=None, base=None, line_offset=0):
@@ -320,9 +350,11 @@ def append_mapping(path, text, *, base=None):
     managed = existing_managed_block(text, path=path, base=base)
     if managed:
         lines = text.splitlines(keepends=True)
-        if "".join(lines[managed[0]:managed[1]]).replace("\r\n", "\n") != render_block():
+        if "".join(lines[managed[0]:managed[1]]).replace("\r\n", "\n") not in (
+            render_block(), render_block(legacy=True)
+        ):
             raise config_error("managed_changed", path=path, base=base, line=managed[0] + 1, reason="managed_block")
-        return path, text.encode(), True
+        return path, upgrade_managed_block(text, managed).encode(), True
     check_command_conflicts(text, path=path, base=base)
     # A standalone include contains command keys at column zero, never a list.
     significant = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
@@ -373,9 +405,10 @@ def plan_configuration(base):
         target = target / "midea_cloud_probe_actions.yaml"
         if target.exists() or target.is_symlink():
             content = config_text(target, base=base)
-            if existing_managed_block(content, path=target, base=base) is None or content != render_block():
+            managed = existing_managed_block(content, path=target, base=base)
+            if managed is None or content not in (render_block(), render_block(legacy=True)):
                 raise config_error("managed_changed", path=target, base=base, line=1, reason="managed_block")
-            return target, content.encode(), True
+            return target, upgrade_managed_block(content, managed).encode(), True
         return target, render_block().encode(), False
     if value and not value.startswith("#"):
         raise config_error("config_layout", path=main, base=base, line=index + 1, reason="shell_command_shape")
@@ -406,7 +439,7 @@ def plan_configuration(base):
         inline_block = index < start < stop <= end and lines[start].rstrip("\r\n") == indent + BEGIN
         if not (root_block or inline_block):
             raise config_error("managed_changed", path=main, base=base, line=start + 1, reason="managed_block")
-        return main, text.encode(), True
+        return main, upgrade_managed_block(text, managed).encode(), True
     check_command_conflicts(body, path=main, base=base, line_offset=index + 1)
     newline = "\r\n" if "\r\n" in text else "\n"
     before = "".join(lines[:end])
@@ -604,7 +637,8 @@ def run(args):
     validate_managed_files(directory, relative_config)
     api = LocalAPI()
     previous_commands = api.commands()
-    if set(COMMANDS) & previous_commands and not already_managed:
+    owned_commands = owned_command_names(edited_path, base=base) if already_managed else set()
+    if (set(COMMANDS) & previous_commands) - owned_commands:
         raise InstallError("command_conflict")
     sources = download_sources(args.revision)
     ensure_private_directory(work)
@@ -625,13 +659,14 @@ def run(args):
         validate_managed_files(directory, relative_config)
         manifest = {
             "owner": OWNER, "revision": args.revision, "configuration": relative_config,
+            "action_schema_version": 2, "commands": list(COMMANDS),
             "files": {name: sha256(data) for name, data in sources.items()},
         }
         writes = {directory / name: data for name, data in sources.items()}
         writes[directory / MANIFEST] = (json.dumps(manifest, indent=2) + "\n").encode()
         writes[edited_path] = configuration
         backup = install_transaction(base, writes, api, previous_commands)
-    print("Zainstalowano i potwierdzono trzy akcje diagnostyczne Midea.", flush=True)
+    print("Zainstalowano i potwierdzono cztery akcje diagnostyczne Midea.", flush=True)
     print("Nie uruchomiono żadnej próby klimatyzacji.", flush=True)
     print(f"Prywatna kopia zapasowa: {backup}", flush=True)
     for name in COMMANDS:

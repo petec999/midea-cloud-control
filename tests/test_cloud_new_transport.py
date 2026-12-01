@@ -5,7 +5,7 @@ import json
 import pathlib
 import sys
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 TOOLS = pathlib.Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -19,6 +19,16 @@ IV = b"fedcba9876543210"
 # MideaSecurity at 4fbb015b9c2fa9445e8f0448aa242f51a02621b3 (synthetic data).
 TOKEN = "f0ecd64e0df3174474d5778591d055b443a728747a328485d12ac88dcf61c06b"
 RANDOM = "fc44c9057f886d3dffc731c31b5f4d4d4f524e1e23462a2b551c4fd03bccd0ea"
+
+# Fixed query fixtures: padded layouts independently serialized with msmart's
+# CRC primitive and message ID 1; compact group 1 also matches the exact fixture
+# in wuwentao/midea-lan 3d968ab1351e13b3efe5974baf5b30799ad4ea06.
+KNOWN_QUERY_FIXTURES = {
+    "state_lua": "aa20ac00000000000003418100ff0000000000000000000000000000000001abc4",
+    "group1_compact": "aa11ac000000000000034121014100013c5f",
+    "group4_lua": "aa20ac000000000000034121014400000000000000000000000000000000013653",
+    "group4_compact": "aa11ac00000000000003412101440001098f",
+}
 
 
 def frame(payload):
@@ -39,6 +49,16 @@ def group_frame():
     payload[0], payload[3], payload[4], payload[5] = 0xC1, 1, 42, 44
     payload[7], payload[8] = 5, 230
     payload[10:15] = bytes([76, 110, 50, 60, 75])
+    return frame(bytes(payload))
+
+
+def group4_frame(group=0x44):
+    payload = bytearray(19)
+    payload[0], payload[3] = 0xC1, group
+    payload[4:8] = bytes([1, 2, 3, 4])
+    payload[8:12] = bytes([0x11, 0x22, 0x33, 0x44])
+    payload[12:16] = bytes([5, 6, 7, 8])
+    payload[16:19] = bytes([1, 0x23, 0x45])
     return frame(bytes(payload))
 
 
@@ -90,6 +110,105 @@ class FakeSession:
 
 
 class CryptoAndFrameTests(unittest.TestCase):
+    def test_known_query_shapes_match_independent_fixtures(self):
+        with patch.object(transport.secrets, "randbelow", return_value=0):
+            for variant, expected in KNOWN_QUERY_FIXTURES.items():
+                with self.subTest(variant=variant):
+                    command = transport.KnownReadCommand(variant)
+                    raw = command.tobytes()
+                    self.assertEqual(raw.hex(), expected)
+                    self.assertEqual(raw[1] + 1, len(raw))
+                    self.assertEqual(raw[2:10], bytes([0xAC, 0, 0, 0, 0, 0, 0, 3]))
+                    self.assertEqual(raw[-2], crc8.calculate(raw[10:-2]))
+                    self.assertEqual(raw[-1], (-sum(raw[1:-1])) & 255)
+                    self.assertEqual(command.request_length, len(raw))
+                    self.assertEqual(command.source_shape,
+                                     "lua_body_22" if variant.endswith("lua") else "compact_body_7")
+        # The Lua C0 is intentionally shorter than the existing msmart C0.
+        self.assertEqual(len(bytes.fromhex(KNOWN_QUERY_FIXTURES["state_lua"])), 33)
+        self.assertEqual(len(ac.GetStateCommand().tobytes()), 34)
+
+    def test_known_query_selector_has_no_arbitrary_frame_or_group(self):
+        for variant in (None, True, 1, b"state_lua", [], {}, "", "group1_lua",
+                        "group7", "display", "b0", "b1", "state_lua "):
+            with self.subTest(variant=repr(variant)), self.assertRaises(ValueError):
+                transport.KnownReadCommand(variant)
+
+    def test_padded_ids_do_not_change_the_query_and_compact_has_no_id(self):
+        for variant in ("state_lua", "group4_lua"):
+            with self.subTest(variant=variant):
+                with patch.object(transport.secrets, "randbelow", return_value=0):
+                    first = transport.KnownReadCommand(variant).tobytes()
+                with patch.object(transport.secrets, "randbelow", return_value=253):
+                    last = transport.KnownReadCommand(variant).tobytes()
+                self.assertEqual(first[:-3], last[:-3])
+                self.assertEqual((first[-3], last[-3]), (1, 254))
+                self.assertEqual(last[-2], crc8.calculate(last[10:-2]))
+                self.assertEqual(last[-1], (-sum(last[1:-1])) & 255)
+        with patch.object(transport.secrets, "randbelow", side_effect=AssertionError("no ID")):
+            for variant in ("group1_compact", "group4_compact"):
+                self.assertEqual(transport.KnownReadCommand(variant).tobytes().hex(),
+                                 KNOWN_QUERY_FIXTURES[variant])
+
+    def test_group4_length_is_checked_before_library_parser(self):
+        with patch.object(ac.Response, "construct") as decoder:
+            for length in range(4, 19):
+                payload = bytearray(length)
+                payload[0], payload[3] = 0xC1, 0x44
+                with self.subTest(length=length), self.assertRaises(transport.NewCloudError) as ctx:
+                    transport._decode_response(frame(bytes(payload)))
+                self.assertEqual(ctx.exception.details,
+                                 {"status": "invalid_frame", "stage": "protocol"})
+            decoder.assert_not_called()
+
+    def test_group4_corruption_crc_and_padding_are_validated(self):
+        raw = group4_frame()
+        for index in range(len(raw)):
+            broken = bytearray(raw)
+            broken[index] ^= 1
+            with self.subTest(index=index), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(bytes(broken))
+        # Recompute the outer checksum after a measurement-byte change; the
+        # unchanged inner CRC must still prevent accepting corrupted telemetry.
+        broken = bytearray(raw)
+        broken[14] ^= 1
+        broken[-1] = (-sum(broken[1:-1])) & 255
+        with self.assertRaises(transport.NewCloudError) as ctx:
+            transport._decode_response(bytes(broken))
+        self.assertEqual(ctx.exception.details["status"], "decode_error")
+        self.assertIsInstance(transport._decode_response(raw + bytes(8)), ac.Group4Response)
+        with self.assertRaises(transport.NewCloudError):
+            transport._decode_response(raw + b"\x01")
+
+    def test_raw_group4_is_whitelisted_and_has_no_inferred_units(self):
+        expected = {
+            "total_energy_bytes_be": [1, 2, 3, 4],
+            "total_energy_raw_be32": 16909060,
+            "current_energy_bytes_be": [5, 6, 7, 8],
+            "current_energy_raw_be32": 84281096,
+            "power_bytes_be": [1, 35, 69],
+            "power_raw_be24": 74565,
+        }
+        for group in (0x04, 0x44):
+            response = transport._decode_response(group4_frame(group))
+            self.assertIs(type(response), ac.Group4Response)
+            response.real_time_power = -999  # Scaled properties are never read.
+            response.private_token = "secret-not-a-measurement"
+            with self.subTest(group=group):
+                result = transport.raw_group4_measurements(response)
+                self.assertEqual(result, expected)
+                self.assertNotIn("secret", json.dumps(result))
+        for response in (None, {}, transport._decode_response(state_frame()),
+                         transport._decode_response(group_frame())):
+            with self.subTest(response_type=type(response).__name__), self.assertRaises(ValueError):
+                transport.raw_group4_measurements(response)
+        for body in (b"\xc1\x00\x00\x44", b"\xc0\x00\x00\x44" + bytes(15),
+                     b"\xc1\x00\x00\x41" + bytes(15)):
+            response = transport._decode_response(group4_frame())
+            response._payload = body
+            with self.subTest(size=len(body)), self.assertRaises(ValueError):
+                transport.raw_group4_measurements(response)
+
     def test_reference_crypto_vectors_and_signing(self):
         self.assertEqual(transport._encrypt_text("-1,0,127,-128", KEY, IV),
                          "8753997cb0cc8279246c9d40a07b9c5f")
@@ -225,6 +344,81 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(response, ac.Group1Response)
         self.assertEqual(response.compressor_frequency, 42)
         self.assertEqual(response.discharge_pipe_temperature, 75)
+        client._api_request.assert_awaited_once()
+
+    async def test_known_reads_rebuild_frames_and_ignore_custom_encoders(self):
+        examples = {
+            "state_lua": (state_frame(), ac.StateResponse),
+            "group1_compact": (group_frame(), ac.Group1Response),
+            "group4_lua": (group4_frame(), ac.Group4Response),
+            "group4_compact": (group4_frame(), ac.Group4Response),
+        }
+        for variant, (reply, response_type) in examples.items():
+            client = self.make_client()
+            client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+            command = transport.KnownReadCommand(variant)
+            with (self.subTest(variant=variant),
+                  patch.object(transport.secrets, "randbelow", return_value=0),
+                  patch.object(transport.KnownReadCommand, "tobytes",
+                               side_effect=AssertionError("caller encoder used"))):
+                response = await client.send_read("123", command)
+            self.assertIs(type(response), response_type)
+            data = client._api_request.await_args.args[1]
+            outgoing = transport._unwrap_m0(transport._parse_signed_csv(
+                transport._decrypt_text(data["order"], KEY, IV)))
+            self.assertEqual(outgoing.hex(), KNOWN_QUERY_FIXTURES[variant])
+            client._api_request.assert_awaited_once()
+
+    async def test_mutated_selectors_subclasses_and_wire_frames_are_rejected(self):
+        client = self.make_client()
+        client._api_request = AsyncMock()
+        class FakeKnown(transport.KnownReadCommand):
+            pass
+        rejected = [FakeKnown("state_lua"), ac.GetGroupDataCommand(4)]
+        for invalid in (None, True, [], b"group4_lua", "display", "b0", "b1"):
+            command = transport.KnownReadCommand("state_lua")
+            object.__setattr__(command, "variant", invalid)
+            rejected.append(command)
+        # Even a valid serialized query is not an allowed command argument.
+        # Single-byte mutations cannot sneak in as caller-supplied wire data.
+        for encoded in KNOWN_QUERY_FIXTURES.values():
+            raw = bytes.fromhex(encoded)
+            rejected.append(raw)
+            for index in range(len(raw)):
+                changed = bytearray(raw)
+                changed[index] ^= 1
+                rejected.append(bytes(changed))
+        for command in rejected:
+            with self.subTest(command_type=type(command).__name__), self.assertRaises(transport.NewCloudError) as ctx:
+                await client.send_read("123", command)
+            self.assertEqual(ctx.exception.details,
+                             {"status": "read_not_allowed", "stage": "read_guard"})
+        client._api_request.assert_not_awaited()
+
+    async def test_known_reads_preserve_account_membership_and_authentication_gate(self):
+        for variant in KNOWN_QUERY_FIXTURES:
+            command = transport.KnownReadCommand(variant)
+            for setup, appliance_id, expected in (
+                    ("normal", "999", "appliance_not_listed"),
+                    ("wrong_type", "123", "unsupported_appliance"),
+                    ("unauthenticated", "123", "not_authenticated")):
+                client = self.make_client()
+                client._api_request = AsyncMock()
+                if setup == "wrong_type":
+                    client._appliances["123"]["type"] = 0xCC
+                elif setup == "unauthenticated":
+                    client._session_id = None
+                with self.subTest(variant=variant, setup=setup), self.assertRaises(transport.NewCloudError) as ctx:
+                    await client.send_read(appliance_id, command)
+                self.assertEqual(ctx.exception.details["status"], expected)
+                client._api_request.assert_not_awaited()
+
+    async def test_known_reads_do_not_retry_an_ambiguous_cloud_error(self):
+        client = self.make_client()
+        client._api_request = AsyncMock(side_effect=transport.NewCloudError(
+            "cloud_error", stage="request", cloud_error_code=3176))
+        with self.assertRaises(transport.NewCloudError):
+            await client.send_read("123", transport.KnownReadCommand("group1_compact"))
         client._api_request.assert_awaited_once()
 
     async def test_missing_and_invalid_replies_are_not_reported_as_unsupported(self):
