@@ -17,7 +17,7 @@ from msmart.device.AC import command as ac
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
-from cloud_new_transport import NewCloudError
+from cloud_new_transport import KnownReadCommand, NewCloudError
 
 spec = importlib.util.spec_from_file_location("core_cloud_probe", TOOLS / "core-cloud-probe.py")
 worker = importlib.util.module_from_spec(spec)
@@ -26,7 +26,12 @@ spec.loader.exec_module(worker)
 
 def response(group=False):
     body = bytearray(19)
-    if group:
+    if group == 4:
+        body[0], body[3] = 0xC1, 0x44
+        body[4:8] = bytes([0, 0, 1, 44])
+        body[12:16] = bytes([0, 0, 0, 10])
+        body[16:19] = bytes([0, 12, 34])
+    elif group:
         body[0], body[3], body[4], body[5] = 0xC1, 1, 45, 50
         body[7], body[8] = 6, 230
         body[10:15] = bytes([80, 110, 50, 60, 75])
@@ -103,6 +108,86 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["group1_observation"], "decoded")
         self.assertEqual(report["transport_controls"]["status"], "controls_passed")
         self.assertEqual(report["results"][1]["measurement_validation"], "not_performed")
+
+    async def test_comparison_modes_have_default_controls_and_one_allowlisted_middle(self):
+        for variant, query in worker.COMPARISON_VARIANTS.items():
+            with self.subTest(variant=variant):
+                self.client.send_read.reset_mock()
+                middle = response(4 if query == 'group4' else query == 'group1')
+                self.client.send_read.side_effect = [response(), middle, response()]
+                report, sleep = await self.execute(variant)
+                commands = [call.args[1] for call in self.client.send_read.await_args_list]
+                self.assertEqual([type(command) for command in commands],
+                                 [ac.GetStateCommand, KnownReadCommand, ac.GetStateCommand])
+                self.assertEqual(commands[1].variant, variant)
+                self.assertEqual(report['query_variant'], variant)
+                self.assertEqual(report['source_shape'], commands[1].source_shape)
+                self.assertEqual(report['request_length'], commands[1].request_length)
+                self.assertEqual(report['requested_sequence'], ['state_before', variant, 'state_after'])
+                self.assertEqual([row['query_variant'] for row in report['results']],
+                                 ['state_default', variant, 'state_default'])
+                self.assertEqual(report['results'][1]['query'], query)
+                count = 3 if variant == 'state_lua' else 2
+                self.assertEqual(report['state_reads'], {'planned': count, 'attempted': count, 'successful': count})
+                self.assertEqual(report['transport_controls']['status'], 'controls_passed')
+                self.assertEqual(report['middle_status'], 'ok')
+                self.assertEqual(report['comparison_observation'], 'decoded')
+                self.assertNotIn('baseline_stability', report)
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
+
+    async def test_group_four_reports_only_raw_selected_values_without_physical_units(self):
+        for variant in ('group4_lua', 'group4_compact'):
+            with self.subTest(variant=variant):
+                self.client.send_read.side_effect = [response(), response(4), response()]
+                report, _ = await self.execute(variant)
+                result = report['results'][1]
+                self.assertEqual(result['measurement_validation'], 'not_performed')
+                self.assertEqual(result['units'], 'unverified')
+                self.assertEqual(result['values'], {
+                    'total_energy_bytes_be': [0, 0, 1, 44], 'total_energy_raw_be32': 300,
+                    'current_energy_bytes_be': [0, 0, 0, 10], 'current_energy_raw_be32': 10,
+                    'power_bytes_be': [0, 12, 34], 'power_raw_be24': 3106,
+                })
+                self.assertNotIn('W', json.dumps(result))
+                self.assertNotIn('kWh', json.dumps(result))
+
+    async def test_middle_lua_failure_remains_separate_from_successful_transport_controls(self):
+        self.client.send_read.side_effect = [response(), None, response()]
+        report, _ = await self.execute('state_lua')
+        self.assertEqual(report['status'], 'completed')
+        self.assertEqual(report['transport_controls']['status'], 'controls_passed')
+        self.assertEqual(report['middle_status'], 'no_reply')
+        self.assertEqual(report['comparison_observation'], 'no_decoded_reply')
+        self.assertEqual(report['state_reads'], {'planned': 3, 'attempted': 3, 'successful': 2})
+        self.assertNotIn('baseline_stability', report)
+
+    async def test_all_comparison_variants_skip_middle_after_failed_initial_control(self):
+        for variant in worker.COMPARISON_VARIANTS:
+            with self.subTest(variant=variant):
+                self.client.send_read.reset_mock()
+                self.client.send_read.side_effect = [None, response()]
+                report, _ = await self.execute(variant)
+                self.assertEqual(report['status'], 'inconclusive')
+                self.assertEqual(report['middle_status'], 'skipped_initial_control_failed')
+                self.assertEqual(report['device_reads_attempted'], 2)
+                self.assertTrue(all(type(call.args[1]) is ac.GetStateCommand
+                                    for call in self.client.send_read.await_args_list))
+
+    async def test_comparison_auth_error_stops_before_final_control_without_relogin(self):
+        self.client.send_read.side_effect = [response(), NewCloudError(
+            'cloud_error', stage='request', cloud_error_code=3106)]
+        report, _ = await self.execute('group4_compact')
+        self.assertEqual(report['stop_reason'], 'authentication_or_account_limit')
+        self.assertEqual(report['results'][2]['status'], 'skipped_auth_failure')
+        self.assertEqual(self.client.send_read.await_count, 2)
+        self.client.login.assert_awaited_once()
+
+    async def test_group_four_rejects_another_typed_response(self):
+        self.client.send_read.side_effect = [response(), response(True), response()]
+        report, _ = await self.execute('group4_lua')
+        self.assertEqual(report['middle_status'], 'unexpected_response')
+        self.assertEqual(report['results'][1]['values'], {})
+        self.assertEqual(report['results'][1]['units'], 'unverified')
 
     async def test_auth_failure_stops_remaining_queries_without_relogin(self):
         for code in (3106, 3144, 7610, 65027):
@@ -207,6 +292,8 @@ class CoreWorkerCliTests(unittest.TestCase):
         help_result = subprocess.run([sys.executable, "-I", path, "--help"], capture_output=True, text=True)
         self.assertEqual(help_result.returncode, 0)
         self.assertIn("baseline_short", help_result.stdout)
+        for variant in worker.COMPARISON_VARIANTS:
+            self.assertIn(variant, help_result.stdout)
         bad = subprocess.run([sys.executable, "-I", path, "arbitrary_command"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
         self.assertEqual(bad.stdout, "")

@@ -26,9 +26,9 @@ firmware and transport will behave the same way.
   The response parser (`binToModel`) and request builder (`jsonToData`),
   including the complete query branch, precede the truncation and are visible.
   This audit examines those sections statically; it does not execute the Lua.
-- No fresh requests were sent to the appliance or the vendor cloud for this
-  audit. Previously performed long/short group and vendor-frame tests are not
-  presented as new experiments.
+- The initial static audit sent no fresh requests to the appliance or vendor
+  cloud. Later live follow-ups are recorded separately below. Earlier
+  long/short group and vendor-frame tests are not presented as new experiments.
 
 The vendor source, account details, device identifiers, authentication data and
 raw private captures are not included in this repository. Offsets below refer
@@ -170,9 +170,91 @@ that HA warning, so it must not automatically be blamed on a later reconnect.
 After the separate probe had ended, three explicit HA entity refreshes
 produced fresh state reports with no new Midea log errors in the observed
 interval. This supports a healthy ordinary-read baseline; it does not test
-the optional service group. The next comparison uses C0-only sequences and
+the optional service group. The comparison below uses C0-only sequences and
 short group-1 sequences, with valid state controls and bounded repetitions.
 No additional optional measurements have yet been established.
+
+### Bounded Core follow-up: six live runs
+
+Six runs on one appliance used the installed Core environment: `msmart-ng
+2026.11.1`, `aiohttp 3.14.5` and `pycryptodome 4.6.0`. The repository baseline
+for this follow-up was `2c3c327`. Each sequence was repeated twice on the same
+appliance; the sample size is six runs and one appliance.
+
+| Sequence | Runs | Elapsed time per run | Valid C0 replies | Group-1 result |
+| --- | --- | --- | --- | --- |
+| Short C0-only baseline | 2 | 7.198 s; 7.091 s | 6/6 | Not queried |
+| Long C0-only baseline | 2 | 32.706 s; 32.723 s | 4/6; both final controls returned `3106` | Not queried |
+| Short C0 → group 1 → C0 | 2 | 16.108 s; 16.112 s | 4/4 | Both returned cloud error `3176`; each group request took 9.553 s |
+
+The total is **18 appliance queries: 14/16 valid C0 replies and 0/2 decoded
+group-1 replies**. The two long baselines failed without sending any optional
+group query. In the first long run, HA logged `3106` at `10:43:42.307Z`, about
+29.84 seconds after its refresh and 4.82 seconds before the probe's final
+`3106`. A reloaded integration creates a client with `_last_reconnect = -inf`,
+so its first failed read can immediately trigger a new login despite the
+normal reconnect cooldown; see the [client implementation](../custom_components/midea_cloud_control/client.py).
+The repeated timing pattern is strongly consistent with interference between
+the two authenticated clients. It does not establish the server's session
+policy or directly prove which login invalidated a session.
+
+The short group runs separate a second problem: both initial and final C0
+controls succeeded, while group 1 returned `3176` in both runs. These group
+failures therefore occurred with valid surrounding state controls and cannot
+be explained solely by a failed final session check. No AC response reached
+the parser for those group requests. This establishes failure to obtain the
+optional data through the tested path, not absence of physical sensors or a
+missing decoder as the demonstrated cause.
+
+After every run, only the Midea integration entry was reloaded and verified
+as loaded with a fresh state report. The tests sent no device-setting commands.
+After the final restoration, ordinary HA reports continued advancing and the
+observed post-test log window contained no new Midea errors.
+
+### Cross-implementation comparison and next bounded variants
+
+Comparing a second integration only adds evidence when its actual query or
+interpretation differs. The installed `msmart-ng 2026.11.1` command file is
+identical to its current upstream revision `e92efc5`; upgrading that library
+does not change the long group-1 query used in the six runs above.
+
+The following four explicit read variants are prepared for comparison through
+the same `/new` relay, between default C0 controls. They have not yet been run
+on the appliance through the new comparison action:
+
+| Variant | Query body, including CRC | Complete AA frame | Purpose |
+| --- | --- | --- | --- |
+| `state_lua` | 22 bytes, starting `41 81 00 FF` | 33 bytes | Compare the archived vendor's basic read with the 34-byte default msmart read |
+| `group1_compact` | 7 bytes, `41 21 01 41 00 01 3C` | 18 bytes | Compare the compact service query with the long group-1 format |
+| `group4_lua` | 22 bytes, starting `41 21 01 44` | 33 bytes | Test the vendor's power/energy group through the new relay |
+| `group4_compact` | 7 bytes, `41 21 01 44 00 01 09` | 18 bytes | Compare the compact power/energy query |
+
+The compact layout is independently present in
+[midea-local](https://github.com/midea-lan/midea-local/blob/3a44bc5c6a67e26d64690ffed3fb421830eaf336/midealocal/devices/ac/message.py),
+[midealan, including an exact group-1 fixture](https://github.com/wuwentao/midea-lan/blob/3d968ab1351e13b3efe5974baf5b30799ad4ea06/tests/devices/ac/message_ac_test.py),
+and the group-4 path in
+[Homebridge Midea](https://github.com/kovapatrik/homebridge-midea-platform/blob/f081f36b33e7af963f00061c33e39baeb5385df5/src/devices/ac/MideaACMessage.ts).
+The Lua variants follow the previously archived query branch and the existing
+local `--vendor-frames` implementation. Compact frames were also available in
+the older `--alternative` diagnostic: the new experiment combines those known
+formats with the CBC relay and verified state controls, rather than claiming
+that the formats have never been tried before.
+
+For group 4, libraries disagree on BCD, binary and mixed formats and their
+scaling. The archived Lua combines response bytes 16-18 into an unsigned
+24-bit big-endian value without establishing physical units in that branch.
+Comparison reports therefore retain raw measurement fields with unverified
+units. They must not be used as watts, kWh or COP inputs without validation
+against the actual device model and an independent meter.
+
+Other inspected paths are not added to this test. ESPHome's pinned
+[MideaUART power query](https://github.com/dudanov/MideaUART/blob/eeea6c3e9b4474f067054592b435be1c4e466815/include/Appliance/AirConditioner/StatusData.h)
+has another padded layout and a UART-specific execution path; its success on
+that interface does not prove cloud-relay support. Homebridge gates the BB
+subprotocol on detection and excludes a B1 error-code tag that can affect the
+display on some models. These do not justify a broad scan under a read-only
+constraint. The comparison action accepts only the four named variants, never
+arbitrary command bytes or control parameters.
 
 ## Primary comparison sources
 

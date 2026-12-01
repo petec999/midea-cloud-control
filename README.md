@@ -245,8 +245,10 @@ and mode mapping are not used.
 
 For installations where the assistant can call HA actions but cannot execute
 terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
-`shell_command` actions. Run the installer once from the HA terminal using the
-full revision containing the worker:
+fixed `shell_command` actions and one comparison action with four fixed
+read variants. Run the installer from the HA terminal using the full revision
+containing the worker. Running a newer pinned revision upgrades an unchanged
+managed installation, including the original three-action layout:
 
 ```bash
 python3 tools/install-ha-probe-actions.py --revision FULL_COMMIT_SHA
@@ -271,7 +273,28 @@ configuration values.
 | `shell_command.midea_cloud_probe_baseline_long` | C0 → C0 → C0 | 15 seconds |
 | `shell_command.midea_cloud_probe_group1` | C0 → group 1 → C0 | 2 seconds |
 
-Each action accepts no command text or device-control arguments. It returns a
+The comparison action accepts one named `variant`:
+
+```yaml
+action: shell_command.midea_cloud_probe_compare
+data:
+  variant: group1_compact
+```
+
+| Variant | Middle read, between two default C0 controls |
+| --- | --- |
+| `state_lua` | The archived vendor Lua's basic-state query |
+| `group1_compact` | The compact service-group query used by midea-local/midealan |
+| `group4_lua` | The vendor Lua's power/energy group query |
+| `group4_compact` | The compact power/energy group query used by midea-local/Homebridge |
+
+These are separate short trials with 2-second gaps. Group-4 results retain raw
+measurement values with unverified units; they are not validated watts, kWh or
+COP inputs. See the [audit](docs/telemetry-audit.md) for the source comparison
+and the difference between previous live results and prepared variants.
+
+No action accepts command text or device-control arguments. The comparison
+template and worker both restrict the variant to this fixed list. They return a
 sanitized JSON report in `stdout`, with the usual `stderr` and `returncode`
 fields supplied by HA. Execution is bounded to 50 seconds, below HA's
 60-second shell-command limit; concurrent workers are rejected. The worker
