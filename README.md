@@ -245,7 +245,7 @@ and mode mapping are not used.
 
 For installations where the assistant can call HA actions but cannot execute
 terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
-`shell_command` actions and one comparison action with nineteen fixed
+`shell_command` actions and one comparison action with twenty-three fixed
 read variants. Run the installer from the HA terminal using the full revision
 containing the worker. Running a newer pinned revision upgrades an unchanged
 managed installation, including the original three-action layout and the
@@ -297,7 +297,11 @@ data:
 | `group4_iobroker` | ioBroker's compact power-query body with an extra sequence byte; experimental source format |
 | `group4_nodered` | node-mideahvac's exact compact power query using message version 3 |
 | `capabilities_nodered` | node-mideahvac's first capability query, `B5 01 11`, using message version 3 |
-| `lan_discovery` | Bounded local discovery of the selected appliance, between cloud C0 controls |
+| `group0_compact` | Three raw operating-time counters from C1 group 0; their scope is not validated compressor runtime |
+| `group3_compact` | Outdoor-fan byte from C1 group 3, with a separately labeled, unverified source-derived RPM value |
+| `humidity_b1` | Only B1 property `0015`, reported as humidity when its one-byte value is 1–100 |
+| `louver_vertical_b1` | Only B1 property `0009`, retained as a raw position code without assumed angle units |
+| `lan_discovery` | Bounded local discovery, including optional nonunique protocol model code/subtype, between cloud C0 controls |
 | `lan_state` | Three basic-state reads over a verified local connection |
 | `lan_group1` | The long service-group query, between local C0 controls |
 | `lan_group1_compact` | The compact service-group query, between local C0 controls |
@@ -318,6 +322,15 @@ See the [audit](docs/telemetry-audit.md) for completed live cloud comparisons
 and LAN discovery trials. The selected appliance answered V3 discovery, but
 the tested NetHome Plus credential request failed before local authentication;
 no local AC measurements have yet been obtained.
+
+The four group-0/group-3/B1 variants are **implemented and tested offline but
+not yet run on the selected appliance**. Each has one fixed read and the same
+two C0 controls. A valid B1 reply with no value, a device status, a humidity
+sentinel or an out-of-range value is reported separately from a successful
+measurement. Payload integrity and exact family/group/tag checks are required.
+No B0 setter, arbitrary property list or device-control operation is exposed.
+These additions need the pinned installer to upgrade the previous
+nineteen-variant managed block; the number of shell actions remains four.
 
 The six UART/HomeKit/ioBroker/Node-RED comparison variants were each tested
 once after revision `a9a03153c11c88bbd0b35a77fe8547cd84adfbb8` was installed.
@@ -341,6 +354,14 @@ documented UDP ports and listens briefly. It does not scan address ranges.
 Only a V2/V3 reply matching the selected appliance ID is considered; other
 devices and V1/XML replies are discarded without authentication or TCP reads.
 Discovery success alone is not a successful appliance-state read.
+The model fields are `protocol_model_code` (the documented eight-character,
+nonunique SN8 code) and `protocol_subtype`; they are distinct from the cloud's
+numeric `modelNumber` and the commercial model name. Missing or truncated
+fields remain null. Conflicting valid metadata from the same endpoint clears
+both fields and sets `model_metadata_conflict`. The full serial, MAC, SSID,
+address and credentials are not exported. The extended metadata has not yet
+been read from the selected appliance and does not enable any model-specific
+decoder automatically. Discovery alone performs no token lookup or handshake.
 
 The LAN measurement variants verify the target, then perform their controls
 and optional read over the local connection. A V3 target requires a matching

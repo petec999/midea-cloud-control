@@ -5,6 +5,9 @@ e92efc5166d3bdaad43993cf63828a272dd65616, msmart/{discover,lan}.py.
 The two-byte discovery port and preference for the sender's address follow
 msmart.discover. midea-local also documents a wider port slot [4:8]; its upper
 bytes are not needed for a TCP port and are not used to reject a reply here.
+The nonunique model code and subtype offsets follow midea-lan/midea-local
+0b8cb623a6c402017ffde1fbf96ba70cfb3da5e5, midealocal/discover.py. Missing or
+truncated subtype bytes remain unknown rather than becoming subtype zero.
 Only the existing read allowlist is accepted. Discovery never authenticates,
 constructs a Device, opens TCP for XML/V1, or retains another appliance's data.
 This module does not obtain credentials, publish reports or change settings.
@@ -89,6 +92,9 @@ class DiscoveredAppliance:
     udp_datagrams_sent: int
     _proof: object = None
     advertised_ip_mismatch: bool = False
+    protocol_model_code: str | None = None
+    protocol_subtype: int | None = None
+    model_metadata_conflict: bool = False
 
     def __repr__(self):
         return "DiscoveredAppliance(<redacted>)"
@@ -100,6 +106,9 @@ class DiscoveredAppliance:
             "udp_datagrams_sent": self.udp_datagrams_sent,
             "matching_responses": self.matching_responses,
             "advertised_ip_mismatch": self.advertised_ip_mismatch,
+            "protocol_model_code": self.protocol_model_code,
+            "protocol_subtype": self.protocol_subtype,
+            "model_metadata_conflict": self.model_metadata_conflict,
         }
 
 
@@ -120,7 +129,7 @@ def _validated_inner_packet(packet, expected_id):
 
 
 def _parse_discovery(data, sender_ip, expected_id):
-    """Return only a selected AC endpoint, without reading its serial/MAC.
+    """Return a selected AC endpoint and nonunique protocol model metadata.
 
     The clear inner header permits ID filtering before integrity/decryption.
     V3 discovery carries a V2 envelope at [8:-16], as in both upstream
@@ -153,14 +162,21 @@ def _parse_discovery(data, sender_ip, expected_id):
         if (not 1 <= port <= 65535
                 or not 1 <= name_length <= len(payload) - 41):
             raise ValueError
-        # Inspect only the documented type segment; never decode/store serial
-        # bytes [8:40] or retain the SSID/name itself.
+        # Inspect the documented type segment without retaining the SSID.
+        # Only the nonunique model field [17:25] is extracted from the serial
+        # area [8:40]; the full serial and MAC are never decoded or retained.
         name_parts = payload[41:41 + name_length].split(b"_")
         if len(name_parts) < 2 or name_parts[1].lower() != b"ac":
             raise ValueError
+        model_bytes = payload[17:25]
+        model_code = (model_bytes.decode("ascii") if len(model_bytes) == 8
+                      and model_bytes.isascii() and model_bytes.isalnum() else None)
+        subtype_offset = 57 + name_length
+        subtype = (int.from_bytes(payload[subtype_offset:subtype_offset + 2], "little")
+                   if len(payload) >= subtype_offset + 2 else None)
     except (LanReadError, ValueError, TypeError, IndexError):
         raise LanReadError("invalid_discovery", stage="discovery") from None
-    return host, port, version, reported_ip != host
+    return host, port, version, reported_ip != host, model_code, subtype
 
 
 class _DiscoveryProtocol(asyncio.DatagramProtocol):
@@ -174,6 +190,9 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.invalid_matching = False
         self.network_error = False
         self.advertised_ip_mismatch = False
+        self.protocol_model_code = None
+        self.protocol_subtype = None
+        self.model_metadata_conflict = False
 
     def connection_made(self, transport):
         self.transport = transport
@@ -199,6 +218,17 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
             self.ambiguous = True
         elif self.match is None:
             self.match = endpoint
+        if not self.model_metadata_conflict:
+            for name, value in zip(("protocol_model_code", "protocol_subtype"), result[4:6]):
+                previous = getattr(self, name)
+                if value is not None and previous is not None and value != previous:
+                    # Conflicting valid metadata must never unlock a decoder
+                    # for whichever reply happened to arrive first or last.
+                    self.protocol_model_code = self.protocol_subtype = None
+                    self.model_metadata_conflict = True
+                    break
+                if value is not None:
+                    setattr(self, name, value)
 
     def error_received(self, exc):
         self.network_error = True
@@ -240,7 +270,8 @@ async def discover_appliance(expected_appliance_id, timeout=3):
     host, port, version = protocol.match
     return DiscoveredAppliance(host, port, identifier, version,
                                protocol.matching_responses, protocol.sent, _DISCOVERY_PROOF,
-                               protocol.advertised_ip_mismatch)
+                               protocol.advertised_ip_mismatch, protocol.protocol_model_code,
+                               protocol.protocol_subtype, protocol.model_metadata_conflict)
 
 
 def _reply_expectation(frame):

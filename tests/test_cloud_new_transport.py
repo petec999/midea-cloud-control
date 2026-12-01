@@ -50,6 +50,12 @@ KNOWN_QUERY_FIXTURES = {
     # c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a; PV=3, no appended ID.
     "group4_nodered": "aa11ac00000000000303412101440001098c",
     "capabilities_nodered": "aa0eac00000000000303b501118eeb",
+    # midea-local 3a44bc5c6a67e26d64690ffed3fb421830eaf336:
+    # fixed compact group selectors and single known B1 property, ID 1.
+    "group0_compact": "aa11ac000000000000034121014000019705",
+    "group3_compact": "aa11ac000000000000034121014300017326",
+    "humidity_b1": "aa10ac00000000000003b1011500012c4d",
+    "louver_vertical_b1": "aa10ac00000000000003b101090001dda8",
 }
 KNOWN_QUERY_SHAPES = {
     "state_lua": ("lua_body_22", 0, 3, True, 0),
@@ -65,6 +71,10 @@ KNOWN_QUERY_SHAPES = {
     "group4_iobroker": ("iobroker_group4_body_8", 0, 3, True, 0),
     "group4_nodered": ("nodered_group4_body_7", 3, 3, True, 0),
     "capabilities_nodered": ("nodered_b5_first", 3, 3, True, 0),
+    "group0_compact": ("compact_body_7", 0, 3, True, 0),
+    "group3_compact": ("compact_body_7", 0, 3, True, 0),
+    "humidity_b1": ("b1_single_property_body_6", 0, 3, True, 0),
+    "louver_vertical_b1": ("b1_single_property_body_6", 0, 3, True, 0),
 }
 
 
@@ -112,6 +122,25 @@ def group4_frame(group=0x44):
     payload[12:16] = bytes([5, 6, 7, 8])
     payload[16:19] = bytes([1, 0x23, 0x45])
     return frame(bytes(payload))
+
+
+def group0_frame(group=0x40):
+    # Synthetic complete time counters: BE days, hour, minute, second.
+    return frame(bytes([0xC1, 0x21, 1, group,
+                        0, 1, 2, 3, 4,
+                        0, 0, 5, 6, 7,
+                        0, 0, 1, 2, 3]))
+
+
+def group3_frame(group=0x43, speed=106):
+    # The source capture in midea-local PR736 has raw byte10=106 and group03.
+    return frame(bytes([0xC1, 0x21, 1, group, 0, 0, 0, 0, 0, 8, speed]))
+
+
+def property_frame(tag=0x0015, value=b"\x2c", status=0):
+    # A single-property form using the humidity TLV documented in
+    # https://github.com/wuwentao/midea_ac_lan/issues/102, with trailing ID 0.
+    return frame(bytes([0xB1, 1, tag & 255, tag >> 8, status, len(value)]) + value + b"\x00")
 
 
 def envelope(payload):
@@ -239,13 +268,15 @@ class CryptoAndFrameTests(unittest.TestCase):
         for variant in (None, True, 1, b"state_lua", [], {}, "", "group1_lua",
                         "group7", "display", "b0", "b1", "state_lua ",
                         "group2_homekit", "group7_uart", "capabilities_uart",
-                        "group4_iobroker ", "capabilities_nodered_second"):
+                        "group4_iobroker ", "capabilities_nodered_second",
+                        "group2_compact", "group7_compact", "error_b1",
+                        "temperature_b1", "property_scan", "louver_vertical_b0"):
             with self.subTest(variant=repr(variant)), self.assertRaises(ValueError):
                 transport.KnownReadCommand(variant)
 
     def test_padded_ids_do_not_change_the_query_and_compact_has_no_id(self):
         for variant in ("state_lua", "group4_lua", "state_uart",
-                        "group4_uart", "group4_iobroker"):
+                        "group4_uart", "group4_iobroker", "humidity_b1", "louver_vertical_b1"):
             with self.subTest(variant=variant):
                 with patch.object(transport.secrets, "randbelow", return_value=0):
                     first = transport.KnownReadCommand(variant).tobytes()
@@ -258,9 +289,160 @@ class CryptoAndFrameTests(unittest.TestCase):
         with patch.object(transport.secrets, "randbelow", side_effect=AssertionError("no ID")):
             for variant in ("group1_compact", "group4_compact", "appliance_info",
                             "capabilities_lua_first", "capabilities_lua_second",
-                            "group1_homekit", "group4_nodered", "capabilities_nodered"):
+                            "group1_homekit", "group4_nodered", "capabilities_nodered",
+                            "group0_compact", "group3_compact"):
                 self.assertEqual(transport.KnownReadCommand(variant).tobytes().hex(),
                                  KNOWN_QUERY_FIXTURES[variant])
+
+    def test_group0_counters_are_complete_raw_components_with_unverified_meaning(self):
+        expected = {
+            "electrify_days_raw": 1, "electrify_hours_raw": 2,
+            "electrify_minutes_raw": 3, "electrify_seconds_raw": 4,
+            "total_operating_days_raw": 0, "total_operating_hours_raw": 5,
+            "total_operating_minutes_raw": 6, "total_operating_seconds_raw": 7,
+            "current_operating_days_raw": 0, "current_operating_hours_raw": 1,
+            "current_operating_minutes_raw": 2, "current_operating_seconds_raw": 3,
+        }
+        for group in (0x00, 0x40):
+            response = transport._decode_response(group0_frame(group), expected_variant="group0_compact")
+            result = transport.diagnostic_read_values(response)
+            self.assertEqual(result["values"], expected)
+            self.assertEqual(result["observation"], "received")
+            self.assertFalse(result["units_verified"])
+            self.assertFalse(result["counter_semantics_verified"])
+        payload = group0_frame()[10:-2]
+        for length in range(19):
+            with self.subTest(length=length), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(frame(payload[:length]), expected_variant="group0_compact")
+        for offset, limit in ((6, 24), (7, 60), (8, 60), (11, 24), (12, 60),
+                              (13, 60), (16, 24), (17, 60), (18, 60)):
+            changed = bytearray(payload)
+            changed[offset] = limit
+            response = transport._decode_response(frame(changed), expected_variant="group0_compact")
+            result = transport.diagnostic_read_values(response)
+            self.assertEqual(result["observation"], "invalid_value")
+            self.assertEqual(result["status_detail"], "counter_component_out_of_range")
+            self.assertFalse(result["counter_semantics_verified"])
+            self.assertNotIn("compressor_runtime", result["values"])
+
+    def test_group3_has_minimum_length_and_explicit_raw_rpm_interpretation(self):
+        for group in (0x03, 0x43):
+            for raw in (0, 39, 106, 255):
+                response = transport._decode_response(group3_frame(group, raw),
+                                                      expected_variant="group3_compact")
+                result = transport.diagnostic_read_values(response)
+                self.assertEqual(result["values"], {
+                    "outdoor_fan_speed_raw": raw,
+                    "outdoor_fan_speed_source_rpm": raw * 8,
+                })
+                self.assertEqual(result["rpm_interpretation"],
+                                 "source_derived_unverified_actual_vs_target")
+                self.assertFalse(result["units_verified"])
+        payload = group3_frame()[10:-2]
+        for length in range(11):
+            with self.subTest(length=length), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(frame(payload[:length]), expected_variant="group3_compact")
+        for variant, reply in (("group3_compact", group3_frame(0xC3)),
+                               ("group0_compact", group0_frame(0xC0))):
+            with self.assertRaises(transport.NewCloudError):
+                transport._decode_response(reply, expected_variant=variant)
+
+    def test_b1_values_status_empty_and_sentinels_are_distinct(self):
+        for value in (1, 44, 100):
+            response = transport._decode_response(property_frame(value=bytes([value])),
+                                                  expected_variant="humidity_b1")
+            result = transport.diagnostic_read_values(response)
+            self.assertEqual(result["observation"], "received")
+            self.assertEqual(result["values"], {"indoor_humidity_percent": value})
+        for value, expected in ((0, "missing"), (255, "missing"),
+                                (101, "invalid_value"), (254, "invalid_value")):
+            response = transport._decode_response(property_frame(value=bytes([value])),
+                                                  expected_variant="humidity_b1")
+            result = transport.diagnostic_read_values(response)
+            self.assertEqual(result["observation"], expected)
+            self.assertNotIn("indoor_humidity_percent", result["values"])
+        for variant, tag in (("humidity_b1", 0x15), ("louver_vertical_b1", 9)):
+            for raw in (frame(b"\xb1\x00\x00"), property_frame(tag, b"")):
+                result = transport.diagnostic_read_values(
+                    transport._decode_response(raw, expected_variant=variant))
+                self.assertEqual(result["observation"], "missing")
+                self.assertEqual(result["values"], {})
+            for status in (1, 0x10, 255):
+                for data in (b"", b"\x2c", b"private-extra-value"):
+                    result = transport.diagnostic_read_values(transport._decode_response(
+                        property_frame(tag, data, status), expected_variant=variant))
+                    self.assertEqual(result["observation"], "device_status")
+                    self.assertEqual(result["device_status_code"], status)
+                    self.assertEqual(result["values"], {})
+                    self.assertNotIn("private", json.dumps(result))
+        for value in (0, 30, 255):
+            result = transport.diagnostic_read_values(transport._decode_response(
+                property_frame(9, bytes([value])), expected_variant="louver_vertical_b1"))
+            self.assertEqual(result["values"], {"louver_vertical_raw": value})
+            self.assertNotIn("degrees", json.dumps(result))
+
+    def test_b1_rejects_wrong_tags_counts_tlvs_and_trailers(self):
+        valid = property_frame()[10:-2]
+        # Complete but unrequested properties, even if they have error status.
+        bad_payloads = [property_frame(tag, status=status)[10:-2]
+                        for tag in (9, 0x003F, 0x007E, 0x0215)
+                        for status in (0, 0x10)]
+        bad_payloads.extend(valid[:length] for length in range(len(valid)))
+        bad_payloads.extend((
+            b"\xb1\x00", b"\xb1\x00\x00\x00",  # Missing/extra count0 trailer.
+            valid + b"\x00", valid + b"\x01",  # Extra bytes beyond the single ID.
+            b"\xb1\x02" + valid[2:-1] * 2 + b"\x00",  # Duplicate TLV.
+            b"\xb1\x02" + valid[2:-1] + property_frame(9)[12:-3] + b"\x00",
+            property_frame(value=b"\x01\x02")[10:-2],  # Success must be one byte.
+            bytes([0xB1, 1, 0x15, 0, 0x10, 5, 1, 0]),  # Truncated failed TLV.
+        ))
+        # The published capture proves the TLV/trailing-ID structure and CRC;
+        # its six properties are intentionally outside our single-tag policy.
+        capture = bytes.fromhex("b106420000010118000000150000012c1700000164330200004b0000000035")
+        self.assertEqual(crc8.calculate(capture[:-1]), capture[-1])
+        bad_payloads.append(capture[:-1])
+        for payload in bad_payloads:
+            with self.subTest(payload=payload.hex()), self.assertRaises(transport.NewCloudError):
+                transport._decode_response(frame(payload), expected_variant="humidity_b1")
+
+    def test_diagnostic_crc_checksum_and_public_projection_are_independent(self):
+        examples = {
+            "group0_compact": group0_frame(), "group3_compact": group3_frame(),
+            "humidity_b1": property_frame(), "louver_vertical_b1": property_frame(9),
+        }
+        for variant, raw in examples.items():
+            with self.subTest(variant=variant):
+                payload = raw[10:-2]
+                # Both documented payload integrity forms remain accepted.
+                for check in (crc8.calculate(payload), (-sum(payload)) & 255):
+                    checked = aa_frame(payload + bytes([check]))
+                    response = transport._decode_response(checked, expected_variant=variant)
+                    self.assertIs(type(response), transport.DiagnosticReadResponse)
+                    self.assertEqual(response.id, payload[0])
+                    self.assertEqual(response.payload, payload)
+                    self.assertEqual(response.query_variant, variant)
+                    self.assertEqual(transport.response_metadata(response)["frame_length"], len(checked))
+                wrong = next(byte for byte in range(256)
+                             if byte not in (crc8.calculate(payload), (-sum(payload)) & 255))
+                with self.assertRaises(transport.NewCloudError):
+                    transport._decode_response(aa_frame(payload + bytes([wrong])), expected_variant=variant)
+                with self.assertRaises(transport.NewCloudError):
+                    transport._decode_response(raw[:-1] + bytes([raw[-1] ^ 1]), expected_variant=variant)
+                with self.assertRaises(transport.NewCloudError):
+                    transport._decode_response(raw + b"\x01", expected_variant=variant)
+                response = transport._decode_response(raw + bytes(8), expected_variant=variant)
+                first = transport.diagnostic_read_values(response)
+                first["values"]["extra_private_field"] = "private-secret"
+                second = transport.diagnostic_read_values(response)
+                self.assertNotIn("private", json.dumps(second))
+                self.assertNotIn("payload=", repr(response))
+                self.assertNotIn("payload", second)
+                self.assertNotIn("frame", second)
+                with self.assertRaises((AttributeError, TypeError)):
+                    response.observation = "replaced"
+        for response in (None, {}, transport._decode_response(state_frame())):
+            with self.assertRaises(ValueError):
+                transport.diagnostic_read_values(response)
 
     def test_metadata_belongs_to_verified_response_and_is_a_fresh_copy(self):
         raw = bytearray(state_frame())
@@ -774,6 +956,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "group4_iobroker": (group4_frame(), ac.Group4Response),
             "group4_nodered": (group4_frame(), ac.Group4Response),
             "capabilities_nodered": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
+            "group0_compact": (group0_frame(), transport.DiagnosticReadResponse),
+            "group3_compact": (group3_frame(), transport.DiagnosticReadResponse),
+            "humidity_b1": (property_frame(), transport.DiagnosticReadResponse),
+            "louver_vertical_b1": (property_frame(9), transport.DiagnosticReadResponse),
         }
         for variant, (reply, response_type) in examples.items():
             client = self.make_client()
@@ -803,7 +989,63 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 declarations = transport.capability_declarations(response)
                 self.assertEqual(declarations["raw_enums"]["0x0216"], 4)
                 self.assertTrue(declarations["declared_support"]["energy_stats"])
+            elif response_type is transport.DiagnosticReadResponse:
+                result = transport.diagnostic_read_values(response)
+                self.assertEqual(result["observation"], "received")
+                self.assertTrue(result["values"])
+                self.assertFalse(result["units_verified"])
             client._api_request.assert_awaited_once()
+
+    async def test_diagnostic_reads_use_real_decoder_and_preserve_missing_or_device_status(self):
+        cases = (
+            ("humidity_b1", property_frame(value=b"\x00"), "missing", {}),
+            ("humidity_b1", property_frame(value=b"\xff"), "missing", {}),
+            ("humidity_b1", property_frame(value=b"\x65"), "invalid_value", {"indoor_humidity_raw": 101}),
+            ("humidity_b1", property_frame(status=0x10), "device_status", {}),
+            ("louver_vertical_b1", property_frame(9, b""), "missing", {}),
+            ("louver_vertical_b1", frame(b"\xb1\x00\x00"), "missing", {}),
+            ("louver_vertical_b1", property_frame(9, b"\x2c", 1), "device_status", {}),
+        )
+        for variant, reply, observation, values in cases:
+            client = self.make_client()
+            client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+            with self.subTest(variant=variant, observation=observation):
+                response = await client.send_read("123", transport.KnownReadCommand(variant))
+                self.assertIs(type(response), transport.DiagnosticReadResponse)
+                result = transport.diagnostic_read_values(response)
+                self.assertEqual(result["observation"], observation)
+                self.assertEqual(result["values"], values)
+                self.assertEqual(response.id, 0xB1)
+                self.assertEqual(response.payload, reply[10:-2])
+                client._api_request.assert_awaited_once()
+
+    async def test_diagnostic_reads_reject_wrong_families_groups_tags_and_invalid_integrity(self):
+        cases = {
+            "group0_compact": (group0_frame(), group3_frame(), group_frame(), property_frame()),
+            "group3_compact": (group3_frame(), group0_frame(), group4_frame(), property_frame()),
+            "humidity_b1": (property_frame(), property_frame(9), group0_frame(), group3_frame()),
+            "louver_vertical_b1": (property_frame(9), property_frame(), group_frame(), group4_frame()),
+        }
+        for variant, (valid, *wrong_replies) in cases.items():
+            wrong_crc = bytearray(valid)
+            checksum = (-sum(valid[10:-2])) & 255
+            wrong_crc[-2] = next(byte for byte in range(256)
+                                 if byte not in (valid[-2], checksum))
+            wrong_crc[-1] = (-sum(wrong_crc[1:-1])) & 255
+            wrong_type = bytearray(valid)
+            wrong_type[9] = 2
+            wrong_type[-1] = (-sum(wrong_type[1:-1])) & 255
+            wrong_replies.extend((state_frame(), capabilities_frame(), appliance_info_frame(),
+                                  bytes(wrong_crc), bytes(wrong_type)))
+            for reply in wrong_replies:
+                client = self.make_client()
+                client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+                with self.subTest(variant=variant, family=reply[10], message_type=reply[9]):
+                    with self.assertRaises(transport.NewCloudError) as ctx:
+                        await client.send_read("123", transport.KnownReadCommand(variant))
+                    self.assertIn(ctx.exception.details["status"], ("invalid_frame", "decode_error"))
+                    self.assertEqual(transport.response_metadata(ctx.exception), {})
+                    client._api_request.assert_awaited_once()
 
     async def test_source_comparisons_reject_unrelated_families_groups_and_bad_crc(self):
         replies = (state_frame(), group_frame(), group4_frame(), capabilities_frame(),
