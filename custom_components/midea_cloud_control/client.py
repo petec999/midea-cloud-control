@@ -139,13 +139,13 @@ class MideaCloudClient:
                     "mode": "state",
                     "session": "integration_shared",
                     "values": {
-                        "power_on": response.power_on,
-                        "operational_mode": response.operational_mode,
-                        "target_temperature": response.target_temperature,
-                        "indoor_temperature": response.indoor_temperature,
-                        "outdoor_temperature": response.outdoor_temperature,
-                        "fan_speed": response.fan_speed,
-                        "error_code": response.error_code,
+                        "power_on": getattr(response, "power_on", None),
+                        "operational_mode": getattr(response, "operational_mode", None),
+                        "target_temperature": getattr(response, "target_temperature", None),
+                        "indoor_temperature": getattr(response, "indoor_temperature", None),
+                        "outdoor_temperature": getattr(response, "outdoor_temperature", None),
+                        "fan_speed": getattr(response, "fan_speed", None),
+                        "error_code": getattr(response, "error_code", None),
                     },
                 }
             response = await self._send(appliance_id, GetGroupDataCommand(1))
