@@ -258,6 +258,13 @@ uses the Python and libraries inside **Home Assistant Core**, not the terminal
 add-on's virtual environment. Its files are kept in
 `/config/midea-diagnostics/core-actions/`.
 
+Referenced empty YAML maps and lists (`{}` and `[]`), such as the default
+script and scene files, are accepted during the include scan. A missing
+directory include contributes no files, matching HA's empty-directory
+behavior. If a layout is unsupported, the installer reports the relative
+file, line where available and a fixed reason code without printing
+configuration values.
+
 | Action | Device reads | Gap |
 | --- | --- | --- |
 | `shell_command.midea_cloud_probe_baseline_short` | C0 → C0 → C0 | 2 seconds |
