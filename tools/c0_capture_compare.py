@@ -19,7 +19,10 @@ UART = re.compile(r'\bRX:\s*((?:[0-9a-fA-F]{2}\s+)*[0-9a-fA-F]{2})')
 def payload_from_line(line):
     m = TRACE.search(line)
     if m:
-        raw = bytes.fromhex(m.group(1))
+        try:
+            raw = bytes.fromhex(m.group(1))
+        except ValueError:
+            return None
     else:
         m = UART.search(line)
         if m:
