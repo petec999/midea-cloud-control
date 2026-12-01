@@ -127,5 +127,58 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client._query_locked.await_count, 4)
 
 
+    async def test_diagnostic_state_uses_existing_client_and_lock(self):
+        self.client.connect = AsyncMock()
+        self.client._query_locked = AsyncMock(return_value=state())
+        result = await self.client.diagnostic_read(1, "state")
+        self.assertEqual(result["session"], "integration_shared")
+        self.assertEqual(result["values"]["target_temperature"], 23.5)
+        self.client.connect.assert_not_awaited()
+
+    async def test_diagnostic_group1_is_read_only(self):
+        from msmart.device.AC.command import GetGroupDataCommand, Group1Response
+        self.client.connect = AsyncMock()
+        self.client._send = AsyncMock(return_value=Group1Response.__new__(Group1Response))
+        result = await self.client.diagnostic_read(1, "group1")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["mode"], "group1")
+        self.assertEqual(result["session"], "integration_shared")
+        command = self.client._send.await_args.args[1]
+        self.assertIsInstance(command, GetGroupDataCommand)
+        self.client.connect.assert_not_awaited()
+
+    async def test_diagnostic_invalid_mode_rejected_before_cloud(self):
+        self.client._send = AsyncMock()
+        self.client._query_locked = AsyncMock()
+        with self.assertRaises(ValueError):
+            await self.client.diagnostic_read(1, "set_state")
+        self.client._send.assert_not_awaited()
+        self.client._query_locked.assert_not_awaited()
+
+    async def test_diagnostic_and_normal_read_serialize(self):
+        order = []
+
+        async def mock_query(_):
+            order.append("read-start")
+            await asyncio.sleep(0)
+            order.append("read-end")
+            return state()
+
+        self.client._query_locked = AsyncMock(side_effect=mock_query)
+        await asyncio.gather(
+            self.client.diagnostic_read(1, "state"),
+            self.client.query(1),
+        )
+        self.assertEqual(order, [
+            "read-start", "read-end", "read-start", "read-end",
+        ])
+
+    async def test_diagnostic_group1_wrong_reply_fails_without_retry(self):
+        self.client._send = AsyncMock(return_value=state())
+        with self.assertRaises(CloudError):
+            await self.client.diagnostic_read(1, "group1")
+        self.client._send.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
