@@ -82,14 +82,229 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.factory = Mock(return_value=self.client)
 
-    async def execute(self, mode):
+    async def execute(self, mode, **kwargs):
         with patch.object(worker.asyncio, "sleep", new_callable=AsyncMock) as sleep:
-            report = await worker.run(mode, config_dir=self.root, client_factory=self.factory)
+            report = await worker.run(mode, config_dir=self.root, client_factory=self.factory, **kwargs)
         self.assertEqual(self.config.read_bytes(), self.config_before)
         serialized = json.dumps(report)
         for value in ("private-account", "private-password", "987654321", "Jaśminowa"):
             self.assertNotIn(value, serialized)
         return report, sleep
+
+    def lan_fixture(self, version=2):
+        found = SimpleNamespace(version=version, safe_summary=lambda: {
+            'status': 'discovered', 'lan_version': version, 'device_type': 0xAC,
+            'udp_datagrams_sent': 2, 'matching_responses': 1,
+            'advertised_ip_mismatch': True,
+            'host': 'private-host', 'token': 'private-token',
+        })
+        discovery = AsyncMock(return_value=found)
+        lan = SimpleNamespace(authenticate=AsyncMock(), close=AsyncMock(),
+                              send_read=AsyncMock(side_effect=[response(), response(), response()]))
+        lan.safe_summary = lambda: {'lan_version': version,
+                                   'authentication_attempts': lan.authenticate.await_count if version == 3 else 0,
+                                   'read_attempts': lan.send_read.await_count,
+                                   'private_field': 'private-token'}
+        factory = Mock(return_value=lan)
+        self.client.api_request_count = 3
+        self.client.lan_credential_request_count = 0
+        self.client.get_lan_credentials = AsyncMock()
+        self.client.send_read.reset_mock()
+        self.client.send_read.side_effect = AssertionError('No cloud AC request allowed')
+        return discovery, factory, lan, found
+
+    async def test_v2_lan_sequences_use_only_lan_ac_reads_and_never_request_credentials(self):
+        for variant in set(worker.LAN_VARIANTS) - {'lan_discovery'}:
+            with self.subTest(variant=variant):
+                discovery, factory, lan, found = self.lan_fixture()
+                query = worker.LAN_VARIANTS[variant]
+                lan.send_read.side_effect = [response(), response(4 if query == 'group4' else query == 'group1'), response()]
+                report, sleep = await self.execute(variant, discoverer=discovery, lan_client_factory=factory)
+                self.assertEqual(report['status'], 'completed')
+                self.assertEqual(report['transport'], 'lan')
+                self.assertTrue(report['transport_controls']['validates_lan_reads'])
+                self.assertEqual(report['device_reads_attempted'], 3)
+                self.assertEqual(report['request_counts'], {
+                    'cloud_api_requests': 3, 'lan_credential_api_requests': 0,
+                    'udp_discovery_datagrams_sent': 2, 'udp_matching_responses': 1,
+                    'cloud_ac_queries': 0, 'lan_ac_queries': 3, 'lan_authentication_attempts': 0,
+                })
+                discovery.assert_awaited_once_with('987654321', timeout=3)
+                factory.assert_called_once_with(found, credentials=None, timeout=5)
+                self.client.get_lan_credentials.assert_not_awaited()
+                self.client.send_read.assert_not_awaited()
+                lan.authenticate.assert_awaited_once()
+                lan.close.assert_awaited_once()
+                commands = [call.args[1] for call in lan.send_read.await_args_list]
+                self.assertIs(type(commands[0]), ac.GetStateCommand)
+                self.assertIs(type(commands[2]), ac.GetStateCommand)
+                if variant == 'lan_state':
+                    self.assertIs(type(commands[1]), ac.GetStateCommand)
+                    self.assertEqual(report['state_reads']['successful'], 3)
+                elif variant == 'lan_group1':
+                    self.assertIs(type(commands[1]), ac.GetGroupDataCommand)
+                    self.assertEqual(commands[1]._group, 1)
+                else:
+                    self.assertIs(type(commands[1]), KnownReadCommand)
+                    self.assertEqual(commands[1].variant, variant[4:])
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
+                self.assertNotIn('private-host', json.dumps(report))
+                self.assertNotIn('private-token', json.dumps(report))
+                self.assertIs(report['lan_discovery']['advertised_ip_mismatch'], True)
+        for mismatch in (True, False, 1, 'private-host', None):
+            found = SimpleNamespace(safe_summary=lambda: {'advertised_ip_mismatch': mismatch})
+            summary = worker.safe_discovery_summary(found)
+            if type(mismatch) is bool:
+                self.assertIs(summary['advertised_ip_mismatch'], mismatch)
+            else:
+                self.assertNotIn('advertised_ip_mismatch', summary)
+
+    async def test_v3_uses_only_first_confirmed_credentials_once_and_keeps_them_private(self):
+        discovery, factory, lan, found = self.lan_fixture(version=3)
+        credential = SimpleNamespace(token=b'private-token', key=b'private-key', appliance_id='987654321')
+        async def token_lookup(identifier):
+            self.client.api_request_count += 1
+            self.client.lan_credential_request_count += 1
+            return (credential,)
+        self.client.get_lan_credentials.side_effect = token_lookup
+        report, _ = await self.execute('lan_state', discoverer=discovery, lan_client_factory=factory)
+        factory.assert_called_once_with(found, credentials=credential, timeout=5)
+        self.client.get_lan_credentials.assert_awaited_once_with('987654321')
+        self.assertEqual(report['request_counts']['lan_authentication_attempts'], 1)
+        self.assertEqual(report['request_counts']['cloud_api_requests'], 4)
+        self.assertEqual(report['request_counts']['lan_credential_api_requests'], 1)
+        self.assertNotIn('private-token', json.dumps(report))
+        self.assertNotIn('private-key', json.dumps(report))
+
+    async def test_discovery_only_keeps_cloud_controls_separate_and_has_no_lan_read_or_auth(self):
+        discovery, factory, lan, _ = self.lan_fixture(version=3)
+        self.client.send_read.side_effect = [response(), response()]
+        report, _ = await self.execute('lan_discovery', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['status'], 'completed')
+        self.assertEqual(report['device_reads_attempted'], 2)
+        self.assertEqual(report['results'][1]['data_kind'], 'discovery')
+        self.assertEqual(report['results'][1]['values'], {})
+        self.assertEqual(report['transport_controls']['transport'], 'cloud_new_cbc')
+        self.assertFalse(report['transport_controls']['validates_lan_reads'])
+        self.assertEqual(report['request_counts']['cloud_ac_queries'], 2)
+        self.assertEqual(report['request_counts']['lan_ac_queries'], 0)
+        self.assertEqual(report['state_reads']['planned'], 2)
+        factory.assert_not_called()
+        self.client.get_lan_credentials.assert_not_awaited()
+        lan.send_read.assert_not_awaited()
+
+    async def test_discovery_failure_stops_without_queries_or_claiming_unsupported(self):
+        discovery, factory, lan, _ = self.lan_fixture()
+        error = worker.LanSetupFailed('discovery_timeout', 'discovery')
+        error.details['udp_datagrams_sent'] = 2
+        error.details['private_field'] = 'private-token'
+        discovery.side_effect = error
+        report, _ = await self.execute('lan_group1', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['failure']['status'], 'discovery_timeout')
+        self.assertEqual(report['device_reads_attempted'], 0)
+        self.assertEqual(report['request_counts']['udp_discovery_datagrams_sent'], 2)
+        self.assertNotIn('unsupported', json.dumps(report))
+        self.assertNotIn('private-token', json.dumps(report))
+        factory.assert_not_called()
+        lan.send_read.assert_not_awaited()
+        self.client.send_read.assert_not_awaited()
+        self.client.get_lan_credentials.assert_not_awaited()
+
+    async def test_discovery_only_negative_result_keeps_its_final_cloud_control(self):
+        discovery, factory, lan, _ = self.lan_fixture()
+        self.client.send_read.side_effect = [response(), response()]
+        error = worker.LanSetupFailed('discovery_timeout', 'discovery')
+        error.details['udp_datagrams_sent'] = 2
+        discovery.side_effect = error
+        report, _ = await self.execute('lan_discovery', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['middle_status'], 'discovery_timeout')
+        self.assertEqual(report['comparison_observation'], 'no_decoded_reply')
+        self.assertEqual(report['transport_controls']['status'], 'controls_passed')
+        self.assertFalse(report['transport_controls']['validates_lan_reads'])
+        self.assertEqual(report['results'][2]['status'], 'ok')
+        self.assertEqual(self.client.send_read.await_count, 2)
+        self.assertEqual(report['device_reads_attempted'], 2)
+        self.assertEqual(report['request_counts']['lan_ac_queries'], 0)
+        self.assertNotIn('unsupported', json.dumps(report))
+        factory.assert_not_called()
+        self.client.get_lan_credentials.assert_not_awaited()
+        lan.send_read.assert_not_awaited()
+
+    async def test_missing_credentials_and_auth_failure_stop_without_fallback_or_ac_queries(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                discovery, factory, lan, _ = self.lan_fixture(version=3)
+                self.client.get_lan_credentials.return_value = () if missing else (object(),)
+                if not missing:
+                    lan.authenticate.side_effect = worker.LanSetupFailed('lan_authentication_failed', 'authentication')
+                report, _ = await self.execute('lan_state', discoverer=discovery, lan_client_factory=factory)
+                expected = 'missing_lan_credentials' if missing else 'lan_authentication_failed'
+                self.assertEqual(report['failure']['status'], expected)
+                self.assertEqual(report['device_reads_attempted'], 0)
+                self.client.get_lan_credentials.assert_awaited_once()
+                self.client.send_read.assert_not_awaited()
+                lan.send_read.assert_not_awaited()
+                if missing:
+                    factory.assert_not_called()
+                else:
+                    lan.authenticate.assert_awaited_once()
+                    lan.close.assert_awaited_once()
+
+    async def test_lan_auth_failure_during_middle_read_stops_final_read(self):
+        discovery, factory, lan, _ = self.lan_fixture(version=3)
+        self.client.get_lan_credentials.return_value = (object(),)
+        lan.send_read.side_effect = [response(), worker.LanSetupFailed('lan_authentication_failed', 'authentication')]
+        report, _ = await self.execute('lan_group1', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['middle_status'], 'lan_authentication_failed')
+        self.assertEqual(report['results'][2]['status'], 'skipped_auth_failure')
+        self.assertEqual(lan.send_read.await_count, 2)
+        self.assertNotIn('response_metadata', report['results'][1])
+
+    async def test_v3_timeout_does_not_count_unsent_final_control_as_an_ac_query(self):
+        discovery, factory, lan, _ = self.lan_fixture(version=3)
+        self.client.get_lan_credentials.return_value = (object(),)
+        transmitted = 0
+
+        async def send_read(identifier, command):
+            nonlocal transmitted
+            if transmitted == 0:
+                transmitted += 1
+                return response()
+            if transmitted == 1:
+                transmitted += 1
+                raise worker.LanSetupFailed('no_reply', 'request')
+            raise worker.LanSetupFailed('lan_authentication_failed', 'authentication')
+
+        lan.send_read.side_effect = send_read
+        lan.safe_summary = lambda: {
+            'lan_version': 3, 'authentication_attempts': lan.authenticate.await_count,
+            'read_attempts': transmitted,
+        }
+        report, _ = await self.execute('lan_group1', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['middle_status'], 'no_reply')
+        self.assertEqual(report['results'][2]['status'], 'lan_authentication_failed')
+        self.assertFalse(report['results'][2]['attempted'])
+        self.assertEqual(report['state_reads'], {'planned': 2, 'attempted': 1, 'successful': 1})
+        self.assertEqual(report['device_reads_attempted'], 2)
+        self.assertEqual(report['request_counts']['lan_ac_queries'], 2)
+        self.assertEqual(report['transport_controls']['status'], 'inconclusive')
+        self.assertFalse(report['transport_controls']['validates_lan_reads'])
+        lan.authenticate.assert_awaited_once()
+        self.client.get_lan_credentials.assert_awaited_once()
+        self.client.send_read.assert_not_awaited()
+
+    async def test_both_clients_share_one_cleanup_budget(self):
+        discovery, factory, lan, _ = self.lan_fixture()
+        async def blocked_close():
+            await asyncio.Event().wait()
+        lan.close.side_effect = blocked_close
+        self.client.close.side_effect = blocked_close
+        with patch.object(worker, 'CLEANUP_SECONDS', 0.02):
+            report, _ = await self.execute('lan_state', discoverer=discovery, lan_client_factory=factory)
+        self.assertEqual(report['status'], 'completed')
+        self.assertEqual(report['cleanup']['status'], 'timeout')
+        self.client.close.assert_awaited_once()
+        lan.close.assert_awaited_once()
 
     async def test_short_baseline_has_three_true_state_labels_and_no_group(self):
         report, sleep = await self.execute("baseline_short")
@@ -177,7 +392,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('baseline_stability', report)
 
     async def test_all_comparison_variants_skip_middle_after_failed_initial_control(self):
-        for variant in worker.COMPARISON_VARIANTS:
+        for variant in set(worker.COMPARISON_VARIANTS) - set(worker.LAN_VARIANTS):
             with self.subTest(variant=variant):
                 self.client.send_read.reset_mock()
                 self.client.send_read.side_effect = [None, response()]

@@ -39,6 +39,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import re
 import secrets
 from types import MappingProxyType
 from urllib.parse import unquote_plus, urlencode
@@ -74,6 +75,9 @@ SAFE_STAGES = frozenset({
 })
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_ENVELOPE_BYTES = 4096
+# Diagnostic budget, not a claim that LAN tokens have one fixed wire length.
+# It is also below the 16-bit handshake budget after its packet identifier.
+MAX_LAN_TOKEN_BYTES = 1024
 
 # Independent query-layout implementation, not a copy of the vendor Lua.
 # Padded layouts: tools/probe-all.py --vendor-frames at repository commit
@@ -145,6 +149,34 @@ class KnownReadCommand:
         return _known_read_frame(self.variant)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class LanCredentials:
+    """Private in-memory LAN credentials, bound to one selected appliance."""
+
+    appliance_id: str
+    endian: str
+    token: bytes
+    key: bytes
+
+    def __post_init__(self):
+        try:
+            valid = (
+                type(self.appliance_id) is str
+                and _appliance_id(self.appliance_id) == self.appliance_id
+                and int(self.appliance_id) < 2**48
+                and type(self.endian) is str and self.endian in ("little", "big")
+                and type(self.token) is bytes and 0 < len(self.token) <= MAX_LAN_TOKEN_BYTES
+                and type(self.key) is bytes and len(self.key) == 32
+            )
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError("Invalid LAN credential record")
+
+    def __repr__(self):
+        return "LanCredentials(<redacted>)"
+
+
 def _query_crc8(data):
     """Dallas/Maxim CRC-8 used by the reviewed read-query layouts."""
     crc = 0
@@ -171,6 +203,24 @@ def _known_read_frame(variant):
     packet.extend(body)
     packet.append((-sum(packet[1:])) & 0xFF)
     return bytes(packet)
+
+
+def read_command_frame(command):
+    """Rebuild the same closed read allowlist for cloud and local transports."""
+    if type(command) is KnownReadCommand:
+        return _known_read_frame(command.variant)
+    if type(command) is ac.GetStateCommand:
+        query = ac.GetStateCommand()
+    elif type(command) is ac.GetGroupDataCommand and type(command._group) is int and command._group == 1:
+        query = ac.GetGroupDataCommand(1)
+    else:
+        raise NewCloudError("read_not_allowed", stage="read_guard")
+    frame = query.tobytes()
+    if (type(frame) is not bytes or len(frame) < 13 or frame[0] != 0xAA
+            or frame[1] + 1 != len(frame) or frame[2] != 0xAC
+            or frame[8] != 0 or frame[9:11] != b"\x03\x41"):
+        raise NewCloudError("read_not_allowed", stage="read_guard")
+    return frame
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +378,35 @@ def _appliance_id(value):
     return str(result)
 
 
+def _safe_model_number(value):
+    """Keep only an actual numeric modelNumber, without a fallback identifier."""
+    if type(value) is int:
+        return value if 0 <= value < 2**64 else None
+    if (type(value) is str and 0 < len(value) <= 20
+            and value.isascii() and value.isdecimal()):
+        number = int(value)
+        return number if number < 2**64 else None
+    return None
+
+
+def _lan_udpid(appliance_id, endian):
+    """Match msmart 2026.11.1 Security.udpid for a six-byte appliance ID."""
+    digest = hashlib.sha256(int(appliance_id).to_bytes(6, endian)).digest()
+    return bytes(left ^ right for left, right in zip(digest[:16], digest[16:])).hex()
+
+
+def _lan_secret(value, *, is_key=False):
+    # msmart accepts a nonempty token; the 1024-byte cap is our diagnostic
+    # limit. Its V3 handshake derives a 32-byte value and XORs it with the key,
+    # which requires a 32-byte key (not merely any AES key length).
+    maximum = 32 if is_key else MAX_LAN_TOKEN_BYTES
+    if (type(value) is not str or not 0 < len(value) <= maximum * 2
+            or len(value) % 2 or (is_key and len(value) != 64)
+            or re.fullmatch(r"[0-9A-Fa-f]+", value) is None):
+        raise NewCloudError("invalid_reply", stage="reply")
+    return bytes.fromhex(value)
+
+
 def _sign(endpoint, data, app_key):
     params = unquote_plus(urlencode(sorted(data.items())))
     return hashlib.sha256((endpoint + params + app_key).encode("utf-8")).hexdigest()
@@ -457,6 +536,7 @@ class NewCloudClient:
             raise ValueError("Timeout must be between 5 and 120 seconds")
         self.region = "global" if region == "default" else region
         self._api_url = REGIONS[self.region]
+        self._cloud_name = cloud_name
         self._app_id, self._app_key = CLOUDS[cloud_name]
         self._account, self._password = account, password
         self._timeout = timeout
@@ -465,6 +545,19 @@ class NewCloudClient:
         self._key = self._iv = None
         self._appliances = None
         self._message_id = 1
+        self._api_request_count = 0
+        self._lan_credential_request_count = 0
+        self._lan_credential_lookup_started = False
+
+    @property
+    def api_request_count(self):
+        """Number of attempted HTTP requests during this client's lifetime."""
+        return self._api_request_count
+
+    @property
+    def lan_credential_request_count(self):
+        """Number of getToken attempts in the current authenticated session."""
+        return self._lan_credential_request_count
 
     async def close(self):
         if self._session is not None:
@@ -489,6 +582,7 @@ class NewCloudClient:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self._timeout), trust_env=False)
         try:
+            self._api_request_count += 1
             async with self._session.post(self._api_url + endpoint, data=data,
                                           allow_redirects=False) as response:
                 if not 200 <= response.status < 300:
@@ -527,6 +621,8 @@ class NewCloudClient:
         self._session_id = None
         self._key = self._iv = None
         self._appliances = None
+        self._lan_credential_request_count = 0
+        self._lan_credential_lookup_started = False
         response = await self._api_request(
             "/v1/user/login/id/get", {"loginAccount": self._account}, stage="login_id")
         login_id = response.get("loginId")
@@ -557,6 +653,7 @@ class NewCloudClient:
     async def list_appliances(self):
         if not self._session_id:
             raise NewCloudError("not_authenticated", stage="appliances")
+        self._appliances = None
         response = await self._api_request(
             "/v1/appliance/user/list/get/new", {}, stage="appliances")
         items = response.get("list")
@@ -575,26 +672,71 @@ class NewCloudClient:
                     "name": item.get("name") if isinstance(item.get("name"), str) else "Appliance",
                     "type": device_type,
                     "online": item.get("onlineStatus") in ("1", 1, True),
+                    "model_number": _safe_model_number(item.get("modelNumber")),
                 }
         except (KeyError, TypeError, ValueError, AttributeError):
             raise NewCloudError("invalid_appliance_list", stage="appliances") from None
-        self._appliances = appliances
+        # A caller may inspect its copy, but cannot add a listed appliance by
+        # modifying the returned mapping before requesting its LAN credentials.
+        self._appliances = {aid: item.copy() for aid, item in appliances.items()}
         return appliances
+
+    async def get_lan_credentials(self, appliance_id):
+        """Fetch one matching private pair, using at most two known UDP IDs.
+
+        Source: msmart 2026.11.1 BaseCloud.get_token/Discover._authenticate_device
+        and midea-local 15.3.0 get_cloud_keys. Use only this NetHome Plus session;
+        there are no default accounts, alternate apps/regions or retries.
+        """
+        if (self._cloud_name != "NetHome Plus" or self.region != "global"
+                or self._api_url != REGIONS["global"]):
+            raise NewCloudError("read_not_allowed", stage="read_guard")
+        if not self._session_id or self._key is None or self._iv is None:
+            raise NewCloudError("not_authenticated", stage="request")
+        try:
+            aid = _appliance_id(appliance_id)
+            if int(aid) >= 2**48:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise NewCloudError("read_not_allowed", stage="read_guard") from None
+        if self._appliances is None or aid not in self._appliances:
+            raise NewCloudError("appliance_not_listed", stage="read_guard")
+        if self._appliances[aid]["type"] != 0xAC:
+            raise NewCloudError("unsupported_appliance", stage="read_guard")
+        if self._lan_credential_lookup_started:
+            raise NewCloudError("read_not_allowed", stage="read_guard")
+        self._lan_credential_lookup_started = True
+        seen_udpids = set()
+        for endian in ("little", "big"):
+            udpid = _lan_udpid(aid, endian)
+            # Palindromic six-byte IDs have only one distinct derivation.
+            if udpid in seen_udpids:
+                continue
+            seen_udpids.add(udpid)
+            self._lan_credential_request_count += 1
+            response = await self._api_request("/v1/iot/secure/getToken", {
+                "udpid": udpid, "applianceCodes": aid,
+            }, stage="request")
+            tokens = response.get("tokenlist")
+            if (not isinstance(tokens, list) or len(tokens) > 4096
+                    or any(not isinstance(item, dict) for item in tokens)):
+                raise NewCloudError("invalid_api_result", stage="reply")
+            matches = [item for item in tokens if type(item.get("udpId")) is str
+                       and item["udpId"].lower() == udpid]
+            if len(matches) > 1:
+                raise NewCloudError("invalid_reply", stage="reply")
+            if matches:
+                selected = matches[0]
+                token = _lan_secret(selected.get("token"))
+                key = _lan_secret(selected.get("key"), is_key=True)
+                return (LanCredentials(aid, endian, token, key),)
+        return ()
 
     async def send_read(self, appliance_id, command):
         # Rebuild allowlisted queries, so modified attributes or a monkeypatched
         # instance method cannot turn an accepted query object into a write.
-        variant = None
-        if type(command) is ac.GetStateCommand:
-            query = ac.GetStateCommand()
-        elif type(command) is ac.GetGroupDataCommand and type(command._group) is int and command._group == 1:
-            query = ac.GetGroupDataCommand(1)
-        elif type(command) is KnownReadCommand:
-            variant = command.variant
-            if type(variant) is not str or variant not in _KNOWN_READ_LAYOUTS:
-                raise NewCloudError("read_not_allowed", stage="read_guard")
-        else:
-            raise NewCloudError("read_not_allowed", stage="read_guard")
+        frame = read_command_frame(command)
+        variant = command.variant if type(command) is KnownReadCommand else None
         if not self._session_id or self._key is None or self._iv is None:
             raise NewCloudError("not_authenticated", stage="request")
         aid = _appliance_id(appliance_id)
@@ -602,13 +744,6 @@ class NewCloudClient:
             raise NewCloudError("appliance_not_listed", stage="read_guard")
         if self._appliances[aid]["type"] != 0xAC:
             raise NewCloudError("unsupported_appliance", stage="read_guard")
-        frame = _known_read_frame(variant) if variant is not None else query.tobytes()
-        if variant is None and (frame[9] != 3 or frame[10] != 0x41):
-            raise NewCloudError("read_not_allowed", stage="read_guard")
-        if variant is not None:
-            layout = _KNOWN_READ_LAYOUTS[variant]
-            if frame[8] != layout[2] or frame[9] != layout[3]:
-                raise NewCloudError("read_not_allowed", stage="read_guard")
         self._message_id = (self._message_id + 1) & 0xFFFFFFFF
         order = _encrypt_text(_signed_csv(_wrap_m0(frame, aid, self._message_id)),
                               self._key, self._iv)
