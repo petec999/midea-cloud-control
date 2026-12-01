@@ -34,7 +34,7 @@ class MideaCloudClimate(CoordinatorEntity[MideaCloudCoordinator], ClimateEntity)
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_precision = PRECISION_HALVES
     _attr_target_temperature_step = 0.5
     _attr_min_temp = MIN_TEMP
@@ -65,11 +65,11 @@ class MideaCloudClimate(CoordinatorEntity[MideaCloudCoordinator], ClimateEntity)
         return self.coordinator.data
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return getattr(self._state, "indoor_temperature", None)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         return getattr(self._state, "target_temperature", None)
 
     @property
