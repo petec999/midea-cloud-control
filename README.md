@@ -211,6 +211,25 @@ not clone over `/tmp/midea-probe`. It saves a private sanitized JSON report in
 `/config/midea-diagnostics/reports/`; dependencies remain separate from Home
 Assistant. The config entry is only read, and no integration reload is needed.
 
+When run inside an HA add-on with `SUPERVISOR_TOKEN` and Home Assistant API
+access, the launcher also publishes its validated result to
+`sensor.midea_cloud_probe`. The full report is in the `report` attribute, so
+an assistant can read it through HA without filesystem access or copying JSON
+from the terminal. This is a diagnostic state created through the HA REST API;
+it is not a permanent integration entity and may disappear after a Core restart.
+The private report file remains available. A publication failure is reported
+without losing that file or rerunning the device queries.
+
+To publish the latest already saved report without repeating the cloud test:
+
+```bash
+python3 tools/cloud_report_publication.py --ha-config /config
+```
+
+Only the selected sanitized report is sent to the fixed local Supervisor
+endpoint. Credentials stay in the local process. This does not alter
+`allowlist_external_dirs` or install a general-purpose shell action.
+
 Exit code **0** means both state controls passed; check the group-1 result
 separately. Exit code **2** means the test is inconclusive, including a login or
 config-entry failure. Launcher preparation failure exits **1**.
