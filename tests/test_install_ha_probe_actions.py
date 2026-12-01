@@ -1,0 +1,276 @@
+"""Offline installer tests: preserve YAML, bound actions, restore failed installs."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+spec = importlib.util.spec_from_file_location("install_ha_probe_actions", TOOLS / "install-ha-probe-actions.py")
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.main = self.base / "configuration.yaml"
+
+    def plan(self, text):
+        self.main.write_text(text)
+        return installer.plan_configuration(self.base)
+
+    def assert_error(self, code, function, *args):
+        with self.assertRaises(installer.InstallError) as error:
+            function(*args)
+        self.assertEqual(error.exception.code, code)
+
+    def test_inline_mapping_preserves_other_commands_and_root_sections(self):
+        original = ('default_config:\n# private config stays local\nshell_command:\n'
+                    '  haierpi_adaptive_logs: >-\n    ssh haierpi cat /var/log/adaptive.log\n'
+                    '\nautomation: !include automations.yaml\n')
+        path, data, managed = self.plan(original)
+        self.assertEqual(path, self.main)
+        self.assertFalse(managed)
+        expected = original.replace('automation:', installer.render_block('  ') + 'automation:')
+        self.assertEqual(data.decode(), expected)
+        self.assertEqual(self.main.read_text(), original)
+        self.main.write_bytes(data)
+        self.assertEqual(installer.plan_configuration(self.base), (path, data, True))
+
+    def test_root_addition_preserves_existing_package_include_and_is_idempotent(self):
+        original = 'homeassistant:\n  packages: !include_dir_named packages\ndefault_config:\n'
+        path, data, _ = self.plan(original)
+        self.assertEqual(data.decode(), original + '\n' + installer.render_block(root=True))
+        self.main.write_bytes(data)
+        self.assertEqual(installer.plan_configuration(self.base), (path, data, True))
+
+    def test_single_include_changes_only_included_mapping(self):
+        included = self.base / 'shell.yaml'
+        original = 'haierpi_adaptive_logs: "cat /config/adaptive.log"\n'
+        included.write_text(original)
+        root = 'shell_command: !include "shell.yaml" # keep comment\n'
+        path, data, managed = self.plan(root)
+        self.assertEqual(path, included)
+        self.assertTrue(data.decode().startswith(original))
+        self.assertFalse(managed)
+        self.assertEqual(self.main.read_text(), root)
+        included.write_bytes(data)
+        self.assertEqual(installer.plan_configuration(self.base), (path, data, True))
+
+    def test_directory_include_creates_only_dedicated_mapping(self):
+        directory = self.base / 'shell_commands'
+        directory.mkdir()
+        existing = directory / 'haier.yaml'
+        existing.write_text('haierpi_adaptive_logs: "old command"\n')
+        path, data, _ = self.plan('shell_command: !include_dir_merge_named shell_commands\n')
+        self.assertEqual(path, directory / 'midea_cloud_probe_actions.yaml')
+        self.assertEqual(data.decode(), installer.render_block())
+        self.assertEqual(existing.read_text(), 'haierpi_adaptive_logs: "old command"\n')
+        path.write_bytes(data)
+        self.assertEqual(installer.plan_configuration(self.base), (path, data, True))
+
+    def test_three_commands_are_static_and_use_core_python(self):
+        text = installer.render_block(root=True)
+        self.assertNotIn('{{', text)
+        self.assertNotIn('-I ', text)
+        for mode, name in zip(installer.MODES, installer.COMMANDS):
+            self.assertIn(f'{name}: "python3 -E -s {installer.CORE_SCRIPT} {mode}"', text)
+        self.assertEqual(len([line for line in text.splitlines() if 'python3 ' in line]), 3)
+
+    def test_conflicts_edited_markers_and_duplicate_roots_are_refused(self):
+        cases = [
+            ('shell_command:\n  midea_cloud_probe_group1: "something else"\n', 'command_conflict'),
+            ('shell_command: {}\nshell_command: {}\n', 'config_layout'),
+            (installer.render_block(root=True).replace('python3 -E', 'python3 -I'), 'managed_changed'),
+            (installer.render_block(root=True) + 'shell_command:\n  other: "x"\n', 'config_layout'),
+            ('rest_command:\n' + installer.render_block('  '), 'managed_changed'),
+        ]
+        for text, code in cases:
+            with self.subTest(code=code, text=text):
+                self.main.write_text(text)
+                self.assert_error(code, installer.plan_configuration, self.base)
+                self.assertEqual(self.main.read_text(), text)
+
+    def test_ambiguous_yaml_and_escaping_includes_are_refused(self):
+        for text in ('shell_command: {}\n', 'shell_command: *commands\n',
+                     '<<: *defaults\n', '"<<": *defaults\n',
+                     '"shell_\\u0063ommand": {}\n',
+                     'shell_command:\n  <<: *commands\n',
+                     '---\ndefault_config:\n---\nshell_command:\n'):
+            with self.subTest(text=text):
+                self.main.write_text(text)
+                self.assert_error('config_layout', installer.plan_configuration, self.base)
+        for name in ('../shell.yaml', '/etc/passwd'):
+            self.main.write_text(f'shell_command: !include {name}\n')
+            self.assert_error('unsafe_path', installer.plan_configuration, self.base)
+        (self.base / 'linked.yaml').symlink_to('/etc/passwd')
+        self.main.write_text('shell_command: !include linked.yaml\n')
+        self.assert_error('unsafe_path', installer.plan_configuration, self.base)
+
+    def test_crlf_comments_and_existing_final_newline_are_preserved(self):
+        original = b'default_config:\r\nshell_command:\r\n  existing: "echo ok"\r\n'
+        self.main.write_bytes(original)
+        _, data, _ = installer.plan_configuration(self.base)
+        self.assertTrue(data.startswith(original))
+        self.assertNotIn(b'\n', data.replace(b'\r\n', b''))
+
+    def test_sibling_include_conflict_is_found_recursively(self):
+        nested = self.base / 'commands' / 'nested'
+        nested.mkdir(parents=True)
+        self.main.write_text('shell_command: !include_dir_merge_named commands\n')
+        path, data, _ = installer.plan_configuration(self.base)
+        path.write_bytes(data)
+        installer.check_referenced_configurations(self.base, path)
+        (nested / 'unexpected.yaml').write_text('midea_cloud_probe_baseline_short: "echo unexpected"\n')
+        self.assert_error('command_conflict', installer.check_referenced_configurations, self.base, path)
+
+    def test_packages_follow_included_homeassistant_and_nested_package_includes(self):
+        package = self.base / 'packages' / 'nested'
+        package.mkdir(parents=True)
+        self.main.write_text('homeassistant: !include homeassistant.yaml\n' + installer.render_block(root=True))
+        (self.base / 'homeassistant.yaml').write_text('packages: !include_dir_named packages\n')
+        (package / 'device.yaml').write_text('shell_command: !include commands.yaml\n')
+        (package / 'commands.yaml').write_text('old_command: "echo ok"\n')
+        installer.check_referenced_configurations(self.base, self.main)
+        (package / 'commands.yaml').write_text('midea_cloud_probe_group1: "echo unexpected"\n')
+        self.assert_error('command_conflict', installer.check_referenced_configurations, self.base, self.main)
+
+    def test_flow_mapping_cannot_hide_a_duplicate_in_sibling_or_package(self):
+        directory = self.base / 'commands'
+        directory.mkdir()
+        self.main.write_text('shell_command: !include_dir_merge_named commands\n')
+        edited, _, _ = installer.plan_configuration(self.base)
+        for content in ('{midea_cloud_probe_baseline_short: "echo unexpected"}\n',
+                        'package: {shell_command: {"midea_cloud_probe_group1": "echo unexpected"}}\n'):
+            (directory / 'other.yaml').write_text(content)
+            self.assert_error('command_conflict', installer.check_referenced_configurations, self.base, edited)
+
+    def test_ambiguous_package_sources_and_escaped_duplicate_keys_are_refused(self):
+        for value in ('!secret hidden_packages', '*hidden', '{shell_command: {midea_cloud_probe_group1: x}}'):
+            self.main.write_text('homeassistant:\n  packages: ' + value + '\n')
+            code = 'command_conflict' if value.startswith('{') else 'config_layout'
+            self.assert_error(code, installer.check_referenced_configurations, self.base, self.main)
+        self.main.write_text('shell_command:\n  "midea_cloud_probe_\\u0067roup1": x\n')
+        self.assert_error('config_layout', installer.check_referenced_configurations, self.base, self.main)
+
+    def test_managed_sources_require_manifest_and_unchanged_hashes(self):
+        directory = self.base / 'core-actions'
+        directory.mkdir()
+        installer.validate_managed_files(directory, 'configuration.yaml')
+        sources = {name: b'# original\n' for name in installer.SOURCE_FILES}
+        for name, data in sources.items():
+            (directory / name).write_bytes(data)
+        self.assert_error('managed_changed', installer.validate_managed_files, directory, 'configuration.yaml')
+        manifest = {'owner': installer.OWNER, 'configuration': 'configuration.yaml',
+                    'files': {name: installer.sha256(data) for name, data in sources.items()}}
+        (directory / installer.MANIFEST).write_text(json.dumps(manifest))
+        installer.validate_managed_files(directory, 'configuration.yaml')
+        (directory / installer.SOURCE_FILES[0]).write_text('# user change\n')
+        self.assert_error('managed_changed', installer.validate_managed_files, directory, 'configuration.yaml')
+
+    def transaction_fixture(self):
+        self.main.write_bytes(b'password: "local secret"\n')
+        self.main.chmod(0o640)
+        work = self.base / 'midea-diagnostics'
+        work.mkdir(mode=0o700)
+        new = work / 'new.py'
+        writes = {new: b'# new source\n', self.main: b'default_config:\n'}
+        previous = {'reload', 'haierpi_adaptive_logs'}
+        api = Mock()
+        api.commands.return_value = previous | set(installer.COMMANDS)
+        return writes, api, previous, new
+
+    def test_successful_transaction_uses_private_backups_outside_yaml_include(self):
+        writes, api, previous, new = self.transaction_fixture()
+        backup = installer.install_transaction(self.base, writes, api, previous)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+        self.assertEqual(backup.parent, self.base / 'midea-diagnostics' / 'backups')
+        self.assertEqual(stat.S_IMODE(self.main.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(new.stat().st_mode), 0o600)
+        self.assertEqual((backup / '01.bak').read_bytes(), b'password: "local secret"\n')
+        for item in backup.iterdir():
+            self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o600)
+            self.assertNotEqual(item.suffix, '.yaml')
+        api.check.assert_called_once_with()
+        api.reload.assert_called_once_with()
+
+    def test_failed_config_check_restores_exact_bytes_and_does_not_reload(self):
+        writes, api, previous, new = self.transaction_fixture()
+        api.check.side_effect = installer.InstallError('check_failed')
+        self.assert_error('check_failed', installer.install_transaction, self.base, writes, api, previous)
+        self.assertEqual(self.main.read_bytes(), b'password: "local secret"\n')
+        self.assertEqual(stat.S_IMODE(self.main.stat().st_mode), 0o640)
+        self.assertFalse(new.exists())
+        api.reload.assert_not_called()
+
+    def test_failed_reload_restores_files_and_reloads_previous_configuration(self):
+        writes, api, previous, new = self.transaction_fixture()
+        api.reload.side_effect = [installer.InstallError('api_unreachable'), None]
+        api.commands.return_value = previous
+        self.assert_error('api_unreachable', installer.install_transaction, self.base, writes, api, previous)
+        self.assertEqual(api.reload.call_count, 2)
+        self.assertFalse(new.exists())
+        self.assertEqual(self.main.read_bytes(), b'password: "local secret"\n')
+
+    def test_lost_existing_command_is_failure_and_restores_runtime(self):
+        writes, api, previous, _ = self.transaction_fixture()
+        api.commands.side_effect = [set(installer.COMMANDS) | {'reload'}, previous]
+        self.assert_error('verify_failed', installer.install_transaction, self.base, writes, api, previous)
+        self.assertEqual(api.reload.call_count, 2)
+
+    def test_unconfirmed_rollback_is_reported_without_leaking_original_error(self):
+        writes, api, previous, _ = self.transaction_fixture()
+        api.reload.side_effect = RuntimeError('Bearer super-secret-token')
+        self.assert_error('rollback_failed', installer.install_transaction, self.base, writes, api, previous)
+
+    def test_fixed_api_paths_token_is_never_in_error_and_redirects_are_blocked(self):
+        with patch.dict(os.environ, {'SUPERVISOR_TOKEN': 'super-secret-token'}):
+            api = installer.LocalAPI()
+        api._opener = Mock()
+        api._opener.open.side_effect = RuntimeError('Bearer super-secret-token')
+        with self.assertRaises(installer.InstallError) as error:
+            api.call('GET', '/core/api/services')
+        self.assertNotIn('super-secret-token', str(error.exception))
+        request = api._opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, 'http://supervisor/core/api/services')
+        self.assertEqual(request.get_header('Authorization'), 'Bearer super-secret-token')
+        self.assert_error('api_error', api.call, 'POST', '/core/restart')
+        self.assert_error('redirect_rejected', installer.NoRedirect().redirect_request,
+                          None, None, 302, 'moved', {}, 'https://other.invalid/')
+
+    def test_api_checks_result_and_requires_registered_shell_domain(self):
+        with patch.dict(os.environ, {'SUPERVISOR_TOKEN': 'token'}):
+            api = installer.LocalAPI()
+        api.call = Mock(return_value={'result': 'error', 'message': 'private config'})
+        self.assert_error('check_failed', api.check)
+        api.call.assert_called_with('POST', '/core/check', timeout=90)
+        api.call.return_value = []
+        self.assert_error('api_response', api.commands)
+        api.call.return_value = [{'domain': 'shell_command', 'services': {'reload': {}, 'old': {}}}]
+        self.assertEqual(api.commands(), {'reload', 'old'})
+
+    def test_mutable_revision_is_rejected_before_download(self):
+        for revision in ('main', '77fa311', 'a' * 39, 'A' * 40, '../' + 'a' * 40):
+            self.assert_error('invalid_revision', installer.download_sources, revision)
+
+    def test_main_sanitizes_unexpected_errors(self):
+        output = io.StringIO()
+        with patch.object(installer, 'run', side_effect=ValueError('secret-password')):
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(installer.main(['--revision', 'a' * 40]), 1)
+        self.assertIn('ValueError', output.getvalue())
+        self.assertNotIn('secret-password', output.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()
