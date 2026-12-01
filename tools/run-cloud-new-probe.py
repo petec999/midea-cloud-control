@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ import venv
 
 
 REPOSITORY = "petec999/midea-cloud-control"
-FILES = ("cloud_new_transport.py", "probe-cloud-new.py")
+FILES = ("cloud_new_transport.py", "probe-cloud-new.py", "cloud_report_publication.py")
 DEPENDENCIES = {
     "msmart-ng": "2026.11.1",
     "pycryptodome": "4.7.0",
@@ -116,6 +117,31 @@ def save_report(directory: Path, report: dict) -> Path:
     return target
 
 
+def publish_to_home_assistant(source: Path, report: dict) -> bool:
+    """Publish the validated diagnostic using the add-on's local HA API access."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "cloud_report_publication", source / "cloud_report_publication.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Missing publication module")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        print(f"Publikacja raportu w HA niedostępna ({type(exc).__name__}).", file=sys.stderr)
+        return False
+    try:
+        module.publish_report(report)
+    except module.PublicationError as exc:
+        print(f"Raport zachowany lokalnie; publikacja w HA nie powiodła się ({exc.code}).", file=sys.stderr)
+        return False
+    except Exception as exc:
+        print(f"Raport zachowany lokalnie; publikacja w HA nie powiodła się ({type(exc).__name__}).", file=sys.stderr)
+        return False
+    print("Raport dostępny w HA: sensor.midea_cloud_probe", file=sys.stderr, flush=True)
+    return True
+
+
 def run(args: argparse.Namespace) -> int:
     config = Path(args.ha_config).resolve()
     if not (config / ".storage" / "core.config_entries").is_file():
@@ -154,6 +180,7 @@ def run(args: argparse.Namespace) -> int:
                 ) from None
             report["source_revision"] = args.revision
             saved = save_report(reports, report)
+            publish_to_home_assistant(source, report)
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
             print(f"Raport zapisany: {saved}", file=sys.stderr, flush=True)
             if completed.returncode not in (0, 1, 2):
