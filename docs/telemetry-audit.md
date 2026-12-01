@@ -341,12 +341,51 @@ hardware model. The saved Lua source has no measured subtype, firmware or
 LAN-discovery result. Those missing metadata must not be filled from a similar
 model or from the presence of a branch in a multi-model vendor script.
 
-### Next prepared comparison: local transport
+### Local transport: four live trials
 
-The next revision prepares bounded LAN trials. **They have not yet been
-installed or executed on the appliance at this audit update.** A separate
-local path may distinguish a limitation of the cloud relay from the device's
-local protocol support; its outcome is not assumed in advance.
+Revision `5f91d98540c8391292af07aa66de68158d919f49` was installed and four
+bounded trials were executed on 2026-12-01 between 12:14:42 and 12:17:12 UTC
+(13:14:42–13:17:12 Europe/Warsaw). **The appliance answered V3 discovery,
+but no local authentication or AC read was performed: the credential lookup
+ended with a cloud error.**
+
+| Trial | Observed result | Interpretation limit |
+| --- | --- | --- |
+| `lan_discovery` 1 | Initial cloud C0 OK; verified V3 discovery; final cloud C0 `3106` | Discovery is valid; the cloud controls are incomplete |
+| `lan_discovery` 2 | Cloud C0 OK → verified V3 discovery → cloud C0 OK, 9.610 seconds | Confirms discovery with both cloud controls; does not test TCP authentication or local state reads |
+| `lan_state` 1 | Cloud `3106` at `list_appliances`, 1.336 seconds | Stopped before discovery, credentials or LAN reads |
+| `lan_state` 2 | Login/list and V3 discovery succeeded; first `getToken` request returned `9999`, 4.464 seconds | Stopped before the V3 handshake and all local AC queries |
+
+Across these trials there were **six fixed UDP discovery datagrams and three
+matching replies**, four diagnostic cloud C0 queries (three successful),
+one credential API request, **zero authentication attempts and zero LAN AC
+queries**. The worker counted 17 cloud HTTP attempts including its login,
+listing and diagnostic requests. These counts exclude production-integration
+setup and ordinary polling. No group-1/group-4 variant was run after the
+credential failure. The reported `modelNumber` remained absent; no model was
+inferred from a serial number or substituted with zero.
+
+The first trial's `3106` coincided with a production cloud poll. The early
+session failure in the next state trial coincided with user-confirmed manual
+HA controls. Both are session-conflict observations, not evidence that local
+telemetry is unsupported. The integration was restored and a fresh state
+verified after every trial. No appliance-setting commands were sent by the
+diagnostic.
+
+The credential error is one actual observation on the selected NetHome Plus
+account, not an extrapolation from an Ariston example. Its numeric code alone
+does not identify the cause or establish permanent service retirement. The
+current upstream [Midea AC LAN documentation](https://github.com/wuwentao/midea_ac_lan/blob/8caa460eb2c269b43b4d1ef5c11d61362a6c1498/README.md#important-notice)
+separately states that NetHome Plus token retrieval is currently unavailable
+even though its login option is retained. The result is consistent with that
+documented limitation. The second UDP-ID encoding was not tried after the API
+error; no alternate account, app, region or credential service was used.
+
+The local physical-telemetry hypothesis therefore remains **untested**, rather
+than disproved. No additional compressor-frequency, coil-temperature, power,
+energy or fan-RPM measurement was obtained in this phase.
+
+#### Scope of the installed local diagnostics
 
 Only the selected appliance is eligible for a local connection. A small UDP
 discovery exchange uses the two published Midea discovery ports, without

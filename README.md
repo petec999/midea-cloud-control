@@ -306,7 +306,9 @@ found in those exact frames; this does not change the version of C0 or C1
 queries. A reported energy-capability enum is preserved as a declaration,
 without claiming that a power or energy measurement has been obtained.
 See the [audit](docs/telemetry-audit.md) for completed live cloud comparisons
-and the separate, newly prepared LAN probes.
+and LAN discovery trials. The selected appliance answered V3 discovery, but
+the tested NetHome Plus credential request failed before local authentication;
+no local AC measurements have yet been obtained.
 
 Local discovery sends one standard discovery datagram to each of the two
 documented UDP ports and listens briefly. It does not scan address ranges.
