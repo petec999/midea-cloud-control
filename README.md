@@ -167,6 +167,61 @@ and remaining limits.
 The probe is experimental; cloud/device compatibility must be confirmed on
 real hardware. It does not install or change the Home Assistant integration.
 
+### Focused `/new` cloud transport test
+
+`tools/probe-cloud-new.py` tests a separate cloud transport: `/v1/user/login/new`
+and `/v1/appliance/transparent/send/new`, AES-CBC session encryption and the
+`funId=0008` m0 envelope. It uses the same `msmart-ng` state and group-1 command
+encoders as the existing diagnostic. This is a transport experiment, not a
+claim that extra measurements are supported by the appliance.
+
+The probe makes at most three device queries, separated by 15 seconds by
+default: **basic state → group 1 → basic state**. If the first state fails,
+it skips group 1 and attempts only the final state control. It has no write
+commands, capability scan, automatic retry or fallback to another region.
+The default server is the same global host used by the existing NetHome Plus
+and Midea Air integration. A successful final control is required for a
+completed result; a failed optional group never proves hardware absence.
+
+From an existing checkout, with diagnostic dependencies installed:
+
+```bash
+python tools/probe-cloud-new.py --cloud "NetHome Plus" --device "APPLIANCE_NAME"
+```
+
+It prompts for the account and hides password entry. In the Home Assistant
+terminal it can instead read the selected integration's saved credentials
+locally, without printing them or passing them as command-line arguments:
+
+```bash
+python tools/probe-cloud-new.py --ha-config /config --device "APPLIANCE_NAME"
+```
+
+The dedicated launcher prepares an isolated Python environment and downloads
+only the diagnostic files at an explicit immutable commit:
+
+```bash
+python3 tools/run-cloud-new-probe.py --revision FULL_COMMIT_SHA --device "APPLIANCE_NAME"
+```
+
+Replace `FULL_COMMIT_SHA` with the full commit hash containing the diagnostic
+and `APPLIANCE_NAME` with the exact configured name. On the owner's configured
+installation the launcher defaults to `Jaśminowa`. Repeated invocation does
+not clone over `/tmp/midea-probe`. It saves a private sanitized JSON report in
+`/config/midea-diagnostics/reports/`; dependencies remain separate from Home
+Assistant. The config entry is only read, and no integration reload is needed.
+
+Exit code **0** means both state controls passed; check the group-1 result
+separately. Exit code **2** means the test is inconclusive, including a login or
+config-entry failure. Launcher preparation failure exits **1**.
+Reports omit account details, device identifiers,
+tokens and raw frames. These scripts have offline regression coverage; a real
+account/device result is still required before enabling additional telemetry.
+
+Protocol reference: [midea-cloud-cli at the audited revision](https://github.com/veghadam/midea-cloud-cli/blob/4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py).
+The derived transport includes the original MIT notice. Its AC command builder
+and mode mapping are not used.
+
 ## Upstream contributions
 
 The fork's focused proposals remain open in the original repository: [#2 optional state fields](https://github.com/AndreiVasile96/midea-cloud-control/pull/2), [#4 cloud reliability](https://github.com/AndreiVasile96/midea-cloud-control/pull/4), [#5 read-only entities](https://github.com/AndreiVasile96/midea-cloud-control/pull/5) and [#6 Turbo/Sleep](https://github.com/AndreiVasile96/midea-cloud-control/pull/6). These branches remain separate; no claim of upstream acceptance.

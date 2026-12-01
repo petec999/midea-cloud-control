@@ -122,6 +122,29 @@ energy measurements and avoid another broad capability scan without new
 evidence. A future focused test should be motivated by a concrete new frame,
 firmware change or captured valid response, with functioning state controls.
 
+## Focused follow-up: a different cloud transport
+
+The primary implementation in
+[veghadam/midea-cloud-cli](https://github.com/veghadam/midea-cloud-cli/blob/4fbb015b9c2fa9445e8f0448aa242f51a02621b3/midea_cloud.py)
+provides a concrete transport difference: login and transparent-send endpoints
+ending in `/new`, `encryptVersion=1`, AES-CBC session key/IV derivation and
+`funId=0008`. Its m0 envelope carries a message ID, timestamp and appliance-ID
+bytes. These differ from this integration's existing ECB relay.
+
+`tools/probe-cloud-new.py` isolates that difference while retaining the
+installed `msmart-ng` state and group-1 frames and parser. It sends at most
+C0 → C1 group 1 → C0, with 15-second gaps and no retries. A failed initial
+control skips the optional group; a failed final control makes the result
+inconclusive. The default global server matches the existing library's
+NetHome Plus configuration. No new broad capability scan is introduced.
+
+The reference implementation's own AC mode map and command builder are not
+copied. Neither its README claims about other libraries nor the existence of
+its working basic-state path proves that optional C1 telemetry is available.
+The new transport and launcher are validated offline. A successful live test
+on the owner's account and appliance has **not yet been recorded** in this
+audit. Production integration code and existing device settings are untouched.
+
 ## Primary comparison sources
 
 - [msmart-ng command encoder and response parser](https://github.com/mill1000/midea-msmart/blob/e92efc5166d3bdaad43993cf63828a272dd65616/msmart/device/AC/command.py)
