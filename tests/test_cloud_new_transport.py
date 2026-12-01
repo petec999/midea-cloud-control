@@ -34,15 +34,37 @@ KNOWN_QUERY_FIXTURES = {
     # Exact first/second capability queries from the reviewed private Lua.
     "capabilities_lua_first": "aa0eac00000000000303b501004d3d",
     "capabilities_lua_second": "aa0fac00000000000303b50101012166",
+    # MideaUART eeea6c3e9b4474f067054592b435be1c4e466815:
+    # StatusData.h query bodies and Frame.cpp header XOR, message ID 1.
+    "state_uart": "aa21ac8d000000000003418100ff03ff000200000000000000000000000003016971",
+    "group4_uart": "aa22ac8e000000000003412101440000000000000000000000000000000000040149ac",
+    # citi94/midea-homekit-dongle 911e20f423d955fedfa0cd99a5bd89ac9f5415e1:
+    # src/main.cpp GroupDataQuery, with CRC but no message ID.
+    "group1_homekit": "aa1facb300000000000341210141000000000000000000000000000000004695",
+    # TA2k/ioBroker.midea 465d738e489d1128d8ecfe327ea5461259784f04,
+    # lib/midea/devices/ac.js refreshPowerUsage, sequence 1. Its source
+    # constructor starts the counter at 1 and increments before sending;
+    # the separate sequence-2 fixture below checks that first source call.
+    "group4_iobroker": "aa12ac0000000000000341210144000101c2d4",
+    # Exact upstream test/01_cmds.spec.js fixtures, node-mideahvac
+    # c6c8f800bd78a19e7834b469d7d2443d5a9d4a9a; PV=3, no appended ID.
+    "group4_nodered": "aa11ac00000000000303412101440001098c",
+    "capabilities_nodered": "aa0eac00000000000303b501118eeb",
 }
 KNOWN_QUERY_SHAPES = {
-    "state_lua": ("lua_body_22", 0, 3, True),
-    "group1_compact": ("compact_body_7", 0, 3, True),
-    "group4_lua": ("lua_body_22", 0, 3, True),
-    "group4_compact": ("compact_body_7", 0, 3, True),
-    "appliance_info": ("appliance_info_body_19", 0, 0xA0, False),
-    "capabilities_lua_first": ("lua_b5_first", 3, 3, True),
-    "capabilities_lua_second": ("lua_b5_second", 3, 3, True),
+    "state_lua": ("lua_body_22", 0, 3, True, 0),
+    "group1_compact": ("compact_body_7", 0, 3, True, 0),
+    "group4_lua": ("lua_body_22", 0, 3, True, 0),
+    "group4_compact": ("compact_body_7", 0, 3, True, 0),
+    "appliance_info": ("appliance_info_body_19", 0, 0xA0, False, 0),
+    "capabilities_lua_first": ("lua_b5_first", 3, 3, True, 0),
+    "capabilities_lua_second": ("lua_b5_second", 3, 3, True, 0),
+    "state_uart": ("uart_state_body_23", 0, 3, True, 0x8D),
+    "group1_homekit": ("homekit_group1_body_21", 0, 3, True, 0xB3),
+    "group4_uart": ("uart_group4_body_24", 0, 3, True, 0x8E),
+    "group4_iobroker": ("iobroker_group4_body_8", 0, 3, True, 0),
+    "group4_nodered": ("nodered_group4_body_7", 3, 3, True, 0),
+    "capabilities_nodered": ("nodered_b5_first", 3, 3, True, 0),
 }
 
 
@@ -191,8 +213,8 @@ class CryptoAndFrameTests(unittest.TestCase):
                     raw = command.tobytes()
                     self.assertEqual(raw.hex(), expected)
                     self.assertEqual(raw[1] + 1, len(raw))
-                    shape, pv, message_type, body_crc = KNOWN_QUERY_SHAPES[variant]
-                    self.assertEqual(raw[2:10], bytes([0xAC, 0, 0, 0, 0, 0, pv, message_type]))
+                    shape, pv, message_type, body_crc, sync = KNOWN_QUERY_SHAPES[variant]
+                    self.assertEqual(raw[2:10], bytes([0xAC, sync, 0, 0, 0, 0, pv, message_type]))
                     if body_crc:
                         self.assertEqual(raw[-2], crc8.calculate(raw[10:-2]))
                     else:
@@ -204,14 +226,26 @@ class CryptoAndFrameTests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(KNOWN_QUERY_FIXTURES["state_lua"])), 33)
         self.assertEqual(len(ac.GetStateCommand().tobytes()), 34)
 
+    def test_iobroker_sequence_two_matches_the_sources_first_query(self):
+        # Upstream _setMessageId starts at 1 and _nextSetMessageId increments
+        # before serializing. Our bounded random ID keeps that field variable
+        # without importing the stateful poller, and can reproduce its seq=2.
+        with patch.object(transport.secrets, "randbelow", return_value=1):
+            raw = transport.read_command_frame(transport.KnownReadCommand("group4_iobroker"))
+        self.assertEqual(raw.hex(), "aa12ac00000000000003412101440001022075")
+        self.assertEqual(raw[16], 2)
+
     def test_known_query_selector_has_no_arbitrary_frame_or_group(self):
         for variant in (None, True, 1, b"state_lua", [], {}, "", "group1_lua",
-                        "group7", "display", "b0", "b1", "state_lua "):
+                        "group7", "display", "b0", "b1", "state_lua ",
+                        "group2_homekit", "group7_uart", "capabilities_uart",
+                        "group4_iobroker ", "capabilities_nodered_second"):
             with self.subTest(variant=repr(variant)), self.assertRaises(ValueError):
                 transport.KnownReadCommand(variant)
 
     def test_padded_ids_do_not_change_the_query_and_compact_has_no_id(self):
-        for variant in ("state_lua", "group4_lua"):
+        for variant in ("state_lua", "group4_lua", "state_uart",
+                        "group4_uart", "group4_iobroker"):
             with self.subTest(variant=variant):
                 with patch.object(transport.secrets, "randbelow", return_value=0):
                     first = transport.KnownReadCommand(variant).tobytes()
@@ -223,7 +257,8 @@ class CryptoAndFrameTests(unittest.TestCase):
                 self.assertEqual(last[-1], (-sum(last[1:-1])) & 255)
         with patch.object(transport.secrets, "randbelow", side_effect=AssertionError("no ID")):
             for variant in ("group1_compact", "group4_compact", "appliance_info",
-                            "capabilities_lua_first", "capabilities_lua_second"):
+                            "capabilities_lua_first", "capabilities_lua_second",
+                            "group1_homekit", "group4_nodered", "capabilities_nodered"):
                 self.assertEqual(transport.KnownReadCommand(variant).tobytes().hex(),
                                  KNOWN_QUERY_FIXTURES[variant])
 
@@ -733,6 +768,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "appliance_info": (appliance_info_frame(), transport.ApplianceInfoResponse),
             "capabilities_lua_first": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
             "capabilities_lua_second": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
+            "state_uart": (state_frame(), ac.StateResponse),
+            "group1_homekit": (group_frame(), ac.Group1Response),
+            "group4_uart": (group4_frame(), ac.Group4Response),
+            "group4_iobroker": (group4_frame(), ac.Group4Response),
+            "group4_nodered": (group4_frame(), ac.Group4Response),
+            "capabilities_nodered": (capabilities_frame(), transport.CapabilitiesDeclarationResponse),
         }
         for variant, (reply, response_type) in examples.items():
             client = self.make_client()
@@ -748,7 +789,52 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             outgoing = transport._unwrap_m0(transport._parse_signed_csv(
                 transport._decrypt_text(data["order"], KEY, IV)))
             self.assertEqual(outgoing.hex(), KNOWN_QUERY_FIXTURES[variant])
+            self.assertEqual(transport.response_metadata(response)["frame_length"], len(reply))
+            if response_type is ac.Group4Response:
+                # The transport exposes only raw bytes/integers, with no
+                # source-specific BCD/binary choice or fabricated W/kWh.
+                raw_values = transport.raw_group4_measurements(response)
+                self.assertEqual(raw_values["power_bytes_be"], [1, 0x23, 0x45])
+                self.assertEqual(raw_values["power_raw_be24"], 74565)
+                self.assertNotIn("power_w", raw_values)
+            elif response_type is ac.Group1Response:
+                self.assertEqual(response.compressor_frequency, 42)
+            elif response_type is transport.CapabilitiesDeclarationResponse:
+                declarations = transport.capability_declarations(response)
+                self.assertEqual(declarations["raw_enums"]["0x0216"], 4)
+                self.assertTrue(declarations["declared_support"]["energy_stats"])
             client._api_request.assert_awaited_once()
+
+    async def test_source_comparisons_reject_unrelated_families_groups_and_bad_crc(self):
+        replies = (state_frame(), group_frame(), group4_frame(), capabilities_frame(),
+                   appliance_info_frame())
+        expected = {
+            "state_uart": 0,
+            "group1_homekit": 1,
+            "group4_uart": 2,
+            "group4_iobroker": 2,
+            "group4_nodered": 2,
+            "capabilities_nodered": 3,
+        }
+        for variant, good_index in expected.items():
+            bad_crc = bytearray(replies[good_index])
+            bad_crc[-2] ^= 0x80
+            bad_crc[-1] = (-sum(bad_crc[1:-1])) & 255
+            bad_type = bytearray(replies[good_index])
+            bad_type[9] = 2
+            bad_type[-1] = (-sum(bad_type[1:-1])) & 255
+            invalid_replies = [reply for index, reply in enumerate(replies)
+                               if index != good_index]
+            invalid_replies.extend((bytes(bad_crc), bytes(bad_type)))
+            for reply in invalid_replies:
+                client = self.make_client()
+                client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+                with self.subTest(variant=variant, reply_id=reply[10], msg_type=reply[9]):
+                    with self.assertRaises(transport.NewCloudError) as ctx:
+                        await client.send_read("123", transport.KnownReadCommand(variant))
+                    self.assertIn(ctx.exception.details["status"], ("invalid_frame", "decode_error"))
+                    self.assertEqual(transport.response_metadata(ctx.exception), {})
+                    client._api_request.assert_awaited_once()
 
     async def test_errors_and_later_reads_do_not_reuse_prior_metadata_or_declarations(self):
         client = self.make_client()

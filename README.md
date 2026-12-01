@@ -245,7 +245,7 @@ and mode mapping are not used.
 
 For installations where the assistant can call HA actions but cannot execute
 terminal commands, `tools/install-ha-probe-actions.py` adds three fixed
-`shell_command` actions and one comparison action with thirteen fixed
+`shell_command` actions and one comparison action with nineteen fixed
 read variants. Run the installer from the HA terminal using the full revision
 containing the worker. Running a newer pinned revision upgrades an unchanged
 managed installation, including the original three-action layout and the
@@ -291,6 +291,12 @@ data:
 | `appliance_info` | The upstream appliance-information query; retains only validated AA header metadata |
 | `capabilities_lua_first` | The vendor Lua's exact first capability query |
 | `capabilities_lua_second` | The vendor Lua's exact second capability query |
+| `state_uart` | MideaUART's basic-state frame, including its length/type XOR header byte |
+| `group1_homekit` | HomeKit dongle's service-group query, with 20 pre-CRC bytes and no message ID |
+| `group4_uart` | MideaUART's 24-byte power-query body and XOR header byte |
+| `group4_iobroker` | ioBroker's compact power-query body with an extra sequence byte; experimental source format |
+| `group4_nodered` | node-mideahvac's exact compact power query using message version 3 |
+| `capabilities_nodered` | node-mideahvac's first capability query, `B5 01 11`, using message version 3 |
 | `lan_discovery` | Bounded local discovery of the selected appliance, between cloud C0 controls |
 | `lan_state` | Three basic-state reads over a verified local connection |
 | `lan_group1` | The long service-group query, between local C0 controls |
@@ -303,12 +309,23 @@ measurement values with unverified units; they are not validated watts, kWh or
 COP inputs. Appliance information and capability declarations are metadata,
 not measurements. The two fixed Lua capability frames use the version byte
 found in those exact frames; this does not change the version of C0 or C1
-queries. A reported energy-capability enum is preserved as a declaration,
+queries in other variants. The Node-RED dependency explicitly uses version 3
+for its power and capability queries and version 0 for ordinary state reads;
+these two fixed source formats are not a version scan. A reported
+energy-capability enum is preserved as a declaration,
 without claiming that a power or energy measurement has been obtained.
 See the [audit](docs/telemetry-audit.md) for completed live cloud comparisons
 and LAN discovery trials. The selected appliance answered V3 discovery, but
 the tested NetHome Plus credential request failed before local authentication;
 no local AC measurements have yet been obtained.
+
+The six UART/HomeKit/ioBroker/Node-RED comparison variants have offline
+fixture and transport tests, but no live result is recorded yet. Their
+upstream projects use local or serial transports. Sending those exact inner
+query layouts through the working cloud relay is a separate compatibility
+experiment, not established support. Updating the worker requires rerunning
+the pinned installer from the HA terminal; existing actions cannot download
+or execute arbitrary replacement code.
 
 Local discovery sends one standard discovery datagram to each of the two
 documented UDP ports and listens briefly. It does not scan address ranges.
