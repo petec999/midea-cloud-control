@@ -1,0 +1,122 @@
+name: NetHome gcheck d0 route trace
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-gcheck-d0.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Resolve d0 and relative app2base routes
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          pkg=root/'com/midea/iot/sdk'
+          identifier=r'[A-Za-z_$][\w$]*'
+          qname=identifier+r'(?:\.'+identifier+r')*'
+          route=re.compile(r'(?<![\w-])/?(?:v\d+/)?app2base/data/transmit(?:/new)?(?![\w/-])')
+          blocked=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          scrub=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return scrub.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def safe(s):return not blocked.search(s)
+          def unique(a):return list(dict.fromkeys(a))
+          def args(s,start):
+              pos=start;depth=0;q=None;esc=False;out=[]
+              for i in range(start,len(s)):
+                  c=s[i]
+                  if q:
+                      if esc:esc=False
+                      elif c=='\\':esc=True
+                      elif c==q:q=None
+                  elif c in ('"',"'"):q=c
+                  elif c in '([{':depth+=1
+                  elif c==')' and depth==0:return out+[s[pos:i]]
+                  elif c in ')]}':depth-=1
+                  elif c==',' and depth==0:out.append(s[pos:i]);pos=i+1
+              return []
+          fields={'serviceUrl','param','params','data','applianceId','appId','userId','lang','groupId','alias','method','body','serverType'}
+          def shape(a):
+              a=a.strip()
+              if not safe(a):return '<redacted>'
+              if a.startswith('"') and a.endswith('"'):
+                  v=a[1:-1]
+                  if route.fullmatch(v):return 'route:'+v
+                  if v in fields:return 'field:'+v
+                  if v in ('GET','POST','/',''):return 'literal:'+repr(v)
+                  return '<string>'
+              if re.fullmatch(qname,a):return 'symbol:'+a
+              c=re.match(r'(?:new\s+)?('+qname+r')\s*\(',a)
+              if c:return 'call:'+c.group(1)
+              return '<expression>'
+          sources={p:p.read_text(errors='replace') for p in root.rglob('*.java') if 'midea' in p.parts}
+          target=pkg/'d0.java'
+          if target not in sources:raise SystemExit('Missing d0')
+          selected={target}
+          for p,s in sources.items():
+              if route.search(s) or re.search(r'\b(?:implements|extends)\s+(?:[\w.$]+\.)?d0\b',clean(s)):
+                  selected.add(p)
+          # Include explicit same-package implementations and static delegates.
+          for p in list(selected):
+              if p.parent!=pkg:continue
+              code=clean(sources[p])
+              for x in set(re.findall(r'\b(?:extends|implements|new)\s+('+identifier+r')',code)+re.findall(r'\b([a-z][a-z0-9]{0,5})\s*\.\s*'+identifier+r'\s*\(',code)):
+                  q=pkg/(x+'.java')
+                  if q in sources:selected.add(q)
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?('+identifier+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*([;{])')
+          call=re.compile(r'\b('+qname+r')\s*\(')
+          print('SELECTED',len(selected))
+          for p in sorted(selected)[:100]:
+              raw=sources[p];code=clean(raw)
+              print('D0 CLASS',p.relative_to(root))
+              for hit in unique(route.findall(raw)):print(' ROUTE',hit)
+              for m in decl.finditer(code):
+                  name=m.group(1)
+                  if not safe(name) or name in ('if','for','while','catch','switch','try','else'):continue
+                  params=m.group(2)
+                  if m.group(3)==';':
+                      if p==target and safe(params):print(' declaration',name,'parameter types:',', '.join(a.strip().split()[0] for a in params.split(',') if a.strip()))
+                      continue
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if depth:continue
+                  b=code[start:end];body=raw[start:end]
+                  if not (p==target or route.search(body) or (name=='a' and params.count('String')>=3) or re.search(r'\b(?:d0|f6)\b',b)):
+                      continue
+                  print(' METHOD',name,'parameter count',len([x for x in params.split(',') if x.strip()]))
+                  seen=set()
+                  for cm in call.finditer(b):
+                      c=cm.group(1)
+                      if not safe(c) or c in ('if','for','while','switch','catch','new','return','throw','super'):continue
+                      entry=c+'('+', '.join(shape(x) for x in args(body,cm.end())[:10])+')'
+                      if entry not in seen:print('  call:',entry);seen.add(entry)
+                      if len(seen)>=70:break
+          print('Route-containing Java classes:',sum(bool(route.search(s)) for s in sources.values()))
+          PY
