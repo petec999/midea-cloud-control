@@ -627,3 +627,11 @@ retried, and the known failed queries are not rerun without new evidence.
 
 The AC LAN documentation explicitly describes service-diagnostic entities as
 optional when an appliance does not return the corresponding group data.
+
+## NetHome Plus local control: independent Homebridge implementation (2026-12-02)
+
+[mgcrea/homebridge-midea-nethome](https://github.com/mgcrea/homebridge-midea-nethome) and its [protocol notes](https://github.com/mgcrea/homebridge-midea-nethome/blob/main/docs/protocol.md) describe captures from official iOS NetHome Plus 5.42.1 and working V3 local control on six other AC units, model 44204, using the standard LAN token exchange. This repository's last push was 2026-09-01. It is not proof of working token issuance in December, nor of Q18/0 engineering telemetry; its energy decoder is explicitly unimplemented. It also notes registration-dependent restrictions on token issuance.
+
+A useful new difference is that the third-party NetHome Plus profile uses appId=1017 with src=17, whereas our experimental /new client uses src=1017. Its legacy login includes iampwd, and its documented captured account uses a regional production host. The original captured iOS registration differs from the public profile; the plugin uses its own standard published NetHome Plus client configuration. These observations warrant offline comparison with official app initialization and the existing legitimate account flow, not alternate identities, credential extraction, or repeated token API calls after a provider rejection. This project's getToken fields udpid and applianceCodes are already covered by our prior implementation. Both UDP-ID byte orders are known; no LAN handshake has been achieved on the selected Q18.
+
+The current HA token-cache audit found no matching cache in the searched live configuration. Backup archives were not investigated. Existing account binding remains unchanged. No new cloud calls or device writes occurred in this research step.
