@@ -206,6 +206,21 @@ def safe_discovery_summary(discovered):
         and model_code.isascii() and model_code.isalnum() else None)
     result["protocol_subtype"] = (
         subtype if conflict is False and type(subtype) is int and 0 <= subtype <= 65535 else None)
+    # Retain only the fixed, non-identifying classifications from discovery.
+    # Do not let a raw 16-byte factory identifier enter the HA report.
+    relation = data.get("v3_trailer_relation")
+    if type(relation) is str and relation in (
+            "all_zero", "derived_little", "derived_big", "derived_both",
+            "different", "mixed_observations"):
+        result["v3_trailer_relation"] = relation
+    transport_conflict = data.get("transport_metadata_conflict")
+    if type(transport_conflict) is bool:
+        result["transport_metadata_conflict"] = transport_conflict
+        if not transport_conflict:
+            for key in ("udp_discovery_version", "appliance_protocol_code"):
+                value = data.get(key)
+                if type(value) is int and 0 <= value <= 255:
+                    result[key] = value
     return result
 
 

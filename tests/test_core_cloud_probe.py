@@ -240,6 +240,30 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 for private in ('private-serial', 'private-mac', 'private-token'):
                     self.assertNotIn(private, json.dumps(result))
 
+    def test_discovery_transport_metadata_is_allowlisted(self):
+        for relation in ("all_zero", "derived_little", "derived_big", "derived_both",
+                         "different", "mixed_observations", "private-raw-id", None):
+            found = SimpleNamespace(safe_summary=lambda: {
+                "v3_trailer_relation": relation, "transport_metadata_conflict": False,
+                "udp_discovery_version": 3, "appliance_protocol_code": 8,
+                "raw_trailer": "private-raw-id",
+            })
+            result = worker.safe_discovery_summary(found)
+            self.assertEqual(result.get("v3_trailer_relation"),
+                             None if relation == "private-raw-id" else relation)
+            self.assertEqual(result["udp_discovery_version"], 3)
+            self.assertEqual(result["appliance_protocol_code"], 8)
+            self.assertNotIn("private-raw-id", json.dumps(result))
+        for conflict, version, code in ((True, 3, 8), (False, True, 256),
+                                        (None, 4, 8), (0, 3, 8)):
+            found = SimpleNamespace(safe_summary=lambda: {
+                "transport_metadata_conflict": conflict,
+                "udp_discovery_version": version, "appliance_protocol_code": code,
+            })
+            result = worker.safe_discovery_summary(found)
+            self.assertNotIn("udp_discovery_version", result)
+            self.assertNotIn("appliance_protocol_code", result)
+
     async def test_discovery_failure_stops_without_queries_or_claiming_unsupported(self):
         discovery, factory, lan, _ = self.lan_fixture()
         error = worker.LanSetupFailed('discovery_timeout', 'discovery')

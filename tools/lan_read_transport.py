@@ -96,6 +96,9 @@ class DiscoveredAppliance:
     protocol_subtype: int | None = None
     model_metadata_conflict: bool = False
     v3_trailer_relation: str | None = None
+    udp_discovery_version: int | None = None
+    appliance_protocol_code: int | None = None
+    transport_metadata_conflict: bool = False
 
     def __repr__(self):
         return "DiscoveredAppliance(<redacted>)"
@@ -113,6 +116,14 @@ class DiscoveredAppliance:
         }
         if self.v3_trailer_relation is not None:
             result["v3_trailer_relation"] = self.v3_trailer_relation
+        if (self.transport_metadata_conflict or self.udp_discovery_version is not None
+                or self.appliance_protocol_code is not None):
+            result["transport_metadata_conflict"] = self.transport_metadata_conflict
+            if not self.transport_metadata_conflict:
+                if self.udp_discovery_version is not None:
+                    result["udp_discovery_version"] = self.udp_discovery_version
+                if self.appliance_protocol_code is not None:
+                    result["appliance_protocol_code"] = self.appliance_protocol_code
         return result
 
 
@@ -132,7 +143,7 @@ def _validated_inner_packet(packet, expected_id):
         raise LanReadError("invalid_frame", stage="protocol") from None
 
 
-def _parse_discovery(data, sender_ip, expected_id):
+def _parse_discovery(data, sender_ip, expected_id, *, include_transport_metadata=False):
     """Return a selected AC endpoint and nonunique protocol model metadata.
 
     The clear inner header permits ID filtering before integrity/decryption.
@@ -180,7 +191,20 @@ def _parse_discovery(data, sender_ip, expected_id):
                    if len(payload) >= subtype_offset + 2 else None)
     except (LanReadError, ValueError, TypeError, IndexError):
         raise LanReadError("invalid_discovery", stage="discovery") from None
-    return host, port, version, reported_ip != host, model_code, subtype
+    result = (host, port, version, reported_ip != host, model_code, subtype)
+    if not include_transport_metadata:
+        return result
+    # wuwentao/midea-lan 534bfed8, discover.py _EXTENDED_FIELDS:
+    # offsets relative to the end of the SSID, not the outer envelope version.
+    # Restrict the report to small nonunique protocol numbers. No random code,
+    # raw trailer, serial, MAC, firmware data or other tail bytes are retained.
+    tail = 41 + name_length
+    udp_version = (int.from_bytes(payload[tail + 4:tail + 8], "little")
+                   if len(payload) >= tail + 8 else None)
+    if udp_version is not None and udp_version > 255:
+        udp_version = None
+    protocol_code = payload[tail + 8] if len(payload) >= tail + 9 else None
+    return result + (udp_version, protocol_code)
 
 
 def _trailer_relation(data, expected_id):
@@ -220,6 +244,9 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.protocol_subtype = None
         self.model_metadata_conflict = False
         self.v3_trailer_relation = None
+        self.udp_discovery_version = None
+        self.appliance_protocol_code = None
+        self.transport_metadata_conflict = False
 
     def connection_made(self, transport):
         self.transport = transport
@@ -232,7 +259,8 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         try:
-            result = _parse_discovery(data, addr[0], self.expected_id)
+            result = _parse_discovery(
+                data, addr[0], self.expected_id, include_transport_metadata=True)
         except LanReadError:
             self.invalid_matching = True
             return
@@ -259,6 +287,16 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
                     # for whichever reply happened to arrive first or last.
                     self.protocol_model_code = self.protocol_subtype = None
                     self.model_metadata_conflict = True
+                    break
+                if value is not None:
+                    setattr(self, name, value)
+        if not self.transport_metadata_conflict:
+            for name, value in zip(
+                    ("udp_discovery_version", "appliance_protocol_code"), result[6:8]):
+                previous = getattr(self, name)
+                if value is not None and previous is not None and value != previous:
+                    self.udp_discovery_version = self.appliance_protocol_code = None
+                    self.transport_metadata_conflict = True
                     break
                 if value is not None:
                     setattr(self, name, value)
@@ -305,7 +343,9 @@ async def discover_appliance(expected_appliance_id, timeout=3):
                                protocol.matching_responses, protocol.sent, _DISCOVERY_PROOF,
                                protocol.advertised_ip_mismatch, protocol.protocol_model_code,
                                protocol.protocol_subtype, protocol.model_metadata_conflict,
-                               protocol.v3_trailer_relation)
+                               protocol.v3_trailer_relation,
+                               protocol.udp_discovery_version, protocol.appliance_protocol_code,
+                               protocol.transport_metadata_conflict)
 
 
 def _reply_expectation(frame):
