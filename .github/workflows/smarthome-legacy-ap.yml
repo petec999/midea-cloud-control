@@ -1,0 +1,104 @@
+name: SmartHome legacy AP implementation comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/smarthome-legacy-ap.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify known legacy and current packages
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/APK/com.midea.ai.overseas?versionCode=306001' -o /tmp/legacy.apk
+          echo '802fb02dc30c114eaee15bd600be3fa873326046  /tmp/legacy.apk' | sha1sum -c
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/current.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/current.xapk' | sha256sum -c
+      - name: Inspect DEX coverage and network API references directly
+        run: |
+          python - <<'PY'
+          import collections,io,re,struct,zipfile
+          # Never execute packages or publish DEX contents, embedded credentials,
+          # raw strings or decompiled source. Count only selected Android API identifiers.
+          needles={
+              'WifiNetworkSpecifier','WifiConfiguration','WifiNetworkSuggestion',
+              'requestNetwork','bindProcessToNetwork','bindSocket','getSocketFactory',
+              'getConnectionInfo','onAvailable','onUnavailable','getDhcpInfo','getSSID',
+              'DatagramSocket','DatagramPacket','SocketTimeoutException',
+              'getScanResults','enableNetwork','getConfiguredNetworks',
+              'ACCESS_FINE_LOCATION','NEARBY_WIFI_DEVICES','114011',
+              'netconfig_fail_description7','error_conf_list.json',
+          }
+          def read_uleb(data, offset):
+              for _ in range(5):
+                  if offset>=len(data):raise ValueError('truncated uleb')
+                  b=data[offset];offset+=1
+                  if b<128:return offset
+              raise ValueError('invalid uleb')
+          def scan(label, archive):
+              counts=collections.Counter()
+              for info in archive.infolist():
+                  if not re.fullmatch(r'classes\d*\.dex',info.filename):continue
+                  raw=archive.read(info)
+                  if not raw.startswith(b'dex\n') or len(raw)<112:
+                      print('DEX_UNRECOGNIZED',label,info.filename,len(raw))
+                      continue
+                  n,off=struct.unpack_from('<II',raw,56)
+                  classes=struct.unpack_from('<I',raw,96)[0]
+                  if n>2_000_000 or off+4*n>len(raw):raise ValueError('bad string table')
+                  found=collections.Counter()
+                  for i in range(n):
+                      try:
+                          start=read_uleb(raw,struct.unpack_from('<I',raw,off+4*i)[0])
+                          end=raw.find(b'\x00',start,min(len(raw),start+300))
+                          if end<0:continue
+                          value=raw[start:end].decode('ascii',errors='strict')
+                      except (UnicodeError,ValueError,struct.error):continue
+                      if value in needles:found[value]+=1
+                      else:
+                          name=value.rsplit('/',1)[-1].rstrip(';')
+                          if name in needles:found[name]+=1
+                  counts.update(found)
+                  print('DEX',label,info.filename,'bytes',len(raw),'classes',classes,'selected_refs',dict(sorted(found.items())))
+              print('API_TOTAL',label,dict(sorted(counts.items())))
+              names=[x.filename for x in archive.infolist() if x.filename.startswith('assets/') and re.search(r'(?i)netconfig|provision|error_conf|\.dex$|\.jar$',x.filename)]
+              print('ASSET_NAMES',label,names[:80])
+          with zipfile.ZipFile('/tmp/legacy.apk') as apk:
+              scan('legacy-3.6.0',apk)
+          with zipfile.ZipFile('/tmp/current.xapk') as bundle:
+              for entry in bundle.infolist():
+                  if entry.filename.endswith('.apk'):
+                      with zipfile.ZipFile(io.BytesIO(bundle.read(entry))) as apk:
+                          scan('current-3.21.0:'+entry.filename,apk)
+          PY
+      - name: Decode legacy package offline and locate provisioning classes
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/legacy-src /tmp/legacy.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/legacy-src/sources
+          python - <<'PY'
+          import pathlib,re,collections
+          root=pathlib.Path('/tmp/legacy-src/sources')
+          pattern=re.compile(r'\b(WifiNetworkSpecifier|WifiConfiguration|requestNetwork|bindProcessToNetwork|bindSocket|getSocketFactory|DatagramSocket|getDhcpInfo|onAvailable|onUnavailable)\b')
+          files=list(root.rglob('*.java'))
+          print('SOURCE_FILES',len(files))
+          found=[]
+          for p in files:
+              s=p.read_text(errors='replace')
+              count=collections.Counter(pattern.findall(s))
+              if not count:continue
+              name=p.relative_to(root).as_posix()
+              if re.search(r'(?i)netconfig|provision|apconfig|softap|connectap|wificonfig',name+' '+s):
+                  found.append((name,count))
+          print('PROVISION_CLASSES',len(found))
+          for name,count in sorted(found,key=lambda x:(-sum(x[1].values()),x[0]))[:35]:
+              print('CANDIDATE_CLASS',name,dict(sorted(count.items())))
+          print('LEGACY_AUDIT_COMPLETE')
+          PY
