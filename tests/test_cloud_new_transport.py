@@ -1216,5 +1216,42 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 transport.NewCloudClient("test", "test", region=region)
 
 
+
+class App2baseProfileTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sdk_fields_and_unchanged_default_profile(self):
+        client = transport.NewCloudClient("test@example.invalid", "synthetic-only")
+        client._session_id = "synthetic"
+        client._session = FakeSession([
+            FakeResponse({"errorCode": 0, "result": {}}),
+            FakeResponse({"errorCode": 0, "result": {}}),
+        ])
+        endpoint = "/v1/app2base/data/transmit/new"
+        extra = {"proType": '{"serviceUrl":"/orac-check/gcheck/gid/list"}',
+                 "data": "synthetic"}
+        await client._api_request(endpoint, extra, stage="request", sdk_app2base=True)
+        await client._api_request(endpoint, extra, stage="request")
+        a, b = [call[1]["data"] for call in client._session.calls]
+        self.assertEqual(set(a), {"src", "sessionId", "format", "stamp", "language",
+                                  "proType", "data", "sign"})
+        self.assertEqual(set(b) - set(a), {"appId", "clientType", "deviceId"})
+        for form in (a, b):
+            unsigned = {k: v for k, v in form.items() if k != "sign"}
+            self.assertEqual(form["sign"], transport._sign(endpoint, unsigned, client._app_key))
+
+    async def test_sdk_profile_refuses_other_operations(self):
+        client = transport.NewCloudClient("test@example.invalid", "synthetic-only")
+        client._session_id = "synthetic"
+        client._session = FakeSession([])
+        good = {"proType": '{"serviceUrl":"/orac-check/gcheck/gid/list"}',
+                "data": "synthetic"}
+        for endpoint, extra in (
+            ("/v1/user/login/new", good),
+            ("/v1/app2base/data/transmit/new", {**good, "appId": "1017"}),
+            ("/v1/app2base/data/transmit/new", {"proType": "other", "data": "synthetic"}),
+        ):
+            with self.assertRaises(transport.NewCloudError):
+                await client._api_request(endpoint, extra, stage="request", sdk_app2base=True)
+        self.assertEqual(client._session.calls, [])
+
 if __name__ == "__main__":
     unittest.main()
