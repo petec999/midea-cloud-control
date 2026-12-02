@@ -1,0 +1,112 @@
+name: NetHome common request fields audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-common-fields.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Map common field names and request builder delegation
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          sdk=pathlib.Path('/tmp/nethome-src/sources/com/midea/iot/sdk')
+          fields={'appId','src','format','stamp','deviceId','clientType','language','sessionId','reqId','sign','proType','data','param','params','serviceUrl','applianceId','userId','appVersion','clientVersion','returnData','method','alias','timestamp','isFull','funId','accessToken','encryptVersion','randomData','loginId','uid','client','appKey','appType','appCode','appName','apiVersion','platform','version','access_token'}
+          # Print field names and structural call identifiers only; never values
+          # from account/session or embedded secrets.
+          ident=r'[A-Za-z_$][\w$]*'
+          qual=ident+r'(?:\.'+ident+r')*'
+          masked=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return masked.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def shape(s):
+              s=s.strip()
+              if s.startswith('"') and s.endswith('"'):return repr(s[1:-1]) if s[1:-1] in fields or s[1:-1] in {'0','1','2','v1','v2','/','/%s/%s','POST','GET','UTF-8'} else '<literal>'
+              if re.fullmatch(qual,s) or re.fullmatch(r'(?:true|false|null|[0-9]{1,3})',s):return s
+              return 'refs='+','.join(dict.fromkeys(re.findall(qual,clean(s))))[:240]
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?('+ident+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          def methods(raw):
+              code=clean(raw)
+              for m in decl.finditer(code):
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if not depth:yield m.group(1),m.group(2),raw[start:end],code[start:end]
+          def args(raw,start):
+              pos=start;depth=0;q=None;esc=False;out=[]
+              for i in range(start,len(raw)):
+                  c=raw[i]
+                  if q:
+                      if esc:esc=False
+                      elif c=='\\':esc=True
+                      elif c==q:q=None
+                      continue
+                  if c in ('"',"'"):q=c
+                  elif c in '([{':depth+=1
+                  elif c==')' and depth==0:return out+[raw[pos:i]]
+                  elif c in ')]}':depth-=1
+                  elif c==',' and depth==0:out.append(raw[pos:i]);pos=i+1
+              return []
+          # Follow the exact d0 inheritance chain.
+          visited=set()
+          cls='d0'
+          while cls not in visited:
+              visited.add(cls)
+              p=sdk/(cls+'.java')
+              if not p.is_file():break
+              raw=p.read_text(errors='replace')
+              parent=re.search(r'\bclass\s+'+cls+r'\s+extends\s+([\w.$]+)',clean(raw))
+              print('INHERITANCE',cls,parent.group(1) if parent else '-')
+              cls=parent.group(1).split('.')[-1] if parent else ''
+              if not cls:break
+          targets=visited|{'c0','c6','f0','b','u2'}
+          for cls in sorted(targets):
+              p=sdk/(cls+'.java')
+              if not p.is_file():continue
+              print('BUILDER CLASS',cls)
+              raw=p.read_text(errors='replace')
+              for name,params,body,code in methods(raw):
+                  if name not in {'a','b','c','d','f0','j','k','f','g'}:continue
+                  relevant=(cls=='c0' and (('String' in params and params.count(',')<=1) or 'c6' in params or 'new c6' in code)) or (cls=='d0' and 'd.a.h' in code) or (cls=='f0' and name=='f0') or (cls=='b' and name in {'f','g','j','k'}) or (cls=='u2' and name=='d') or (cls not in {'c0','d0','f0','b','u2','c6'} and 'String' in params and params.count(',')<=1)
+                  if not relevant:continue
+                  print(' METHOD',name,'parameter count',len([x for x in params.split(',') if x.strip()]))
+                  for m in re.finditer(r'\breturn\s+([^;]{1,700});',body):
+                      print('  return',shape(m.group(1)))
+                  for m in re.finditer(r'\bif\s*\(',code):
+                      a=args(body,m.end())
+                      if a:print('  predicate',shape(a[0]))
+                  for m in re.finditer(r'\b('+qual+r')\s*\(',code):
+                      c=m.group(1)
+                      if c in {'if','for','while','catch','switch','new','return','throw','super'}:continue
+                      a=args(body,m.end())
+                      print('  call',c,tuple(shape(x) for x in a[:6]))
+              # Inventory names of form fields used by this class, not field values.
+              print(' FIELD NAMES',sorted(set(re.findall(r'"([^"\n]{1,40})"',raw))&fields))
+          print('COMMON FIELD AUDIT COMPLETE')
+          PY
