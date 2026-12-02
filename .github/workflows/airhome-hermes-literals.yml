@@ -1,0 +1,194 @@
+name: AirHome telemetry definitions and provider bridge audit
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-hermes-literals.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Prepare pinned open source Hermes parser
+        run: |
+          set -eu
+          git init -q /tmp/hermes-dec
+          git -C /tmp/hermes-dec fetch -q --depth=1 https://github.com/P1sec/hermes-dec.git 2e796663e1fedb93dca51060797ebf3327b3fedb
+          git -C /tmp/hermes-dec checkout -q --detach FETCH_HEAD
+          test "$(git -C /tmp/hermes-dec rev-parse HEAD)" = 2e796663e1fedb93dca51060797ebf3327b3fedb
+      - name: Inspect serialized telemetry properties and provider associations
+        run: |
+          PYTHONPATH=/tmp/hermes-dec/src python - <<'PY'
+          import collections,contextlib,io,json,re,struct,unicodedata,zipfile
+          from hermes_dec.parsers.hbc_file_parser import HBCReader
+          from hermes_dec.parsers.hbc_bytecode_parser import parse_hbc_bytecode
+          from hermes_dec.parsers.hbc_opcodes.def_classes import OperandMeaning
+          from hermes_dec.parsers.serialized_literal_parser import unpack_slp_array,TagType
+
+          # Only fixed categories and structural counts leave the runner.
+          # No bundle contents, secrets, device identifiers or account operations.
+          aliases={
+              'compressor': {'compressor','compresseur','sprezarka','kompressor'},
+              'compressor_frequency': {'compressorfrequency','targetcompressorfrequency','actualcompressorfrequency','compressoractualfrequency','compressortargetfrequency','compressorhz','frequencycompressor','frequencecompresseur','frequenceducompresseur','compressorspeed','compressorrpm','compressorfrequence','compressorfreq','targetfrequency','actualfrequency','runningfrequency','workingfrequency'},
+              'compressor_electrical': {'compressorcurrent','compressorvoltage','compressorpower','compressorconsumption','compressorwatt','compressorwatts'},
+              'defrost': {'defrost','defrosting','defroststatus','defrostmode','defroststate','deicing','degivrage','etatdegivrage','odszranianie'},
+              'coil_temperature': {'coiltemperature','indoorcoiltemperature','outdoorcoiltemperature','evaporatortemperature','condensertemperature','dischargepipetemperature','dischargetemperature','suctiontemperature'},
+              'frequency_generic': {'frequency','frequence','freq','hz','hertz'},
+              'service_short_names': {'fr','ft','t1','t2','t3','t4','tp','th'},
+              'datapoint_model': {'datapoint','datapoints','properties','property','attributes','attribute','parameter','parameters','values','value','code','unit','type','name','label','description','min','max','scale','precision','readonly'},
+              'localization': {'translation','translations','locale','locales','i18n','language','languages','message','messages','title','label','description','frfr','enus','plpl'},
+              'provider_midea': {'midea','msmart','mideamodule','mideadevice'},
+              'provider_gree': {'gree','greemodule','greedevice'},
+              'model_hdh': {'hdh','hdhc','awhdh012n91','00000q18'},
+              'hydronic_family': {'heatpump','hydronic','waterheater','dhw','ballon','watertemperature','tanktemperature','floorheating','piscine','pool'},
+              'ac_family': {'airconditioner','climatiseur','climatisation'},
+              'energy': {'energy','energyconsumption','energyusage','consumption','consommation','powerconsumption','power','watt','watts','kwh','instantaneouspower','realtimepower'},
+              'temperature': {'temperature','indoortemperature','outdoortemperature','targettemperature'},
+              'runtime': {'getdevicestatus','getdeviceinfo','getstatus','getdata','getproperties','getdevice','getdevices','getdevicelist','refreshdevice','subscribe','addlistener'},
+          }
+          target={'compressor','compressor_frequency','compressor_electrical','defrost','coil_temperature'}
+          broad=re.compile(r'(?i)compressor|compresseur|kompressor|sprężark|defrost|dégivrage|degivrage|odszrania|evaporator|condenser|coil.temperature|discharge.temperature')
+          def norm(s):
+              s=unicodedata.normalize('NFKD',s.casefold())
+              return ''.join(c for c in s if c.isascii() and c.isalnum())
+          def tags(s):
+              n=norm(s) if len(s)<=120 else ''
+              return {k for k,v in aliases.items() if n in v}
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              files=[i for i in z.infolist() if i.filename.endswith('.bundle') and i.file_size<=40*1024**2]
+              if len(files)!=1:raise SystemExit('Unexpected bundle inventory')
+              raw=z.read(files[0])
+          if len(raw)<12 or raw[:8]!=bytes.fromhex('c61fbc03c103191f'):
+              raise SystemExit('Unexpected bytecode format')
+          version=struct.unpack_from('<I',raw,8)[0]
+          if version!=96:raise SystemExit('Unsupported bundle version for literal layout')
+          with open('/dev/null','w') as sink:
+              with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                  r=HBCReader();r.read_whole_file(io.BytesIO(raw))
+          print('HERMES_VERSION',version)
+          mapping={}
+          phrases=set()
+          for i,s in enumerate(r.strings):
+              if isinstance(s,str):
+                  t=tags(s)
+                  if t:mapping[i]=t
+                  if broad.search(s) and not t.intersection(target):phrases.add(i)
+          print('EXACT_ALIAS_STRING_COUNTS',dict(collections.Counter(k for ts in mapping.values() for k in ts)))
+          print('OTHER_ENGINEERING_PHRASE_COUNT',len(phrases))
+          stringtags={TagType.LongStringTag,TagType.ShortStringTag,TagType.ByteStringTag}
+          def category(item):
+              if item.tag_type not in stringtags:return set()
+              sid=item.value
+              if not isinstance(sid,int) or not 0<=sid<len(r.strings):raise ValueError('invalid string index')
+              return mapping.get(sid,set()) | ({'engineering_phrase'} if sid in phrases else set())
+          def parse(buf,offset,count):
+              if not 0<=count<=65535 or not 0<=offset<=len(buf):raise ValueError('invalid literal bounds')
+              out=unpack_slp_array(buf[offset:],count,version).items
+              if len(out)!=count:raise ValueError('incomplete literal array')
+              return out
+          counts=collections.Counter();errors=collections.Counter()
+          key_counts=collections.Counter();value_counts=collections.Counter();array_counts=collections.Counter()
+          direct_counts=collections.Counter();findings=[];matched_funcs=set()
+          refs_by_function={};edges=collections.defaultdict(set)
+          for fid,header in enumerate(r.function_headers):
+              direct=collections.Counter()
+              objects=[]
+              try:
+                  for ins in parse_hbc_bytecode(header,r):
+                      for n,operand in enumerate(ins.inst.operands,1):
+                          if operand.operand_meaning==OperandMeaning.string_id:
+                              sid=getattr(ins,'arg'+str(n))
+                              direct.update(mapping.get(sid,()))
+                              if sid in phrases:direct['engineering_phrase']+=1
+                          elif operand.operand_meaning==OperandMeaning.function_id:
+                              child=getattr(ins,'arg'+str(n))
+                              if 0<=child<len(r.function_headers):edges[fid].add(child);edges[child].add(fid)
+                      name=ins.inst.name
+                      if name in ('NewObjectWithBuffer','NewObjectWithBufferLong'):
+                          counts['object_operands']+=1
+                          try:
+                              keys=parse(r.object_keys,ins.arg4,ins.arg3)
+                              vals=parse(r.object_values,ins.arg5,ins.arg3)
+                              kc=collections.Counter();vc=collections.Counter();pairs=[]
+                              for k,v in zip(keys,vals):
+                                  kt=category(k);vt=category(v)
+                                  kc.update(kt);vc.update(vt)
+                                  if (kt|vt).intersection(target|{'engineering_phrase'}):
+                                      pairs.append({'key_categories':sorted(kt),'value_categories':sorted(vt),'value_type':v.tag_type.name})
+                              key_counts.update(kc);value_counts.update(vc)
+                              counts['objects_decoded']+=1
+                              if pairs:
+                                  objects.append({'kind':'object','key_categories':dict(kc),'value_categories':dict(vc),'matching_pairs':pairs[:30]})
+                          except Exception as exc:
+                              errors['object:'+type(exc).__name__]+=1
+                      elif name in ('NewArrayWithBuffer','NewArrayWithBufferLong'):
+                          counts['array_operands']+=1
+                          try:
+                              vals=parse(r.arrays,ins.arg4,ins.arg3)
+                              vc=collections.Counter(k for item in vals for k in category(item))
+                              array_counts.update(vc);counts['arrays_decoded']+=1
+                              if set(vc).intersection(target|{'engineering_phrase'}):
+                                  objects.append({'kind':'array','value_categories':dict(vc)})
+                          except Exception as exc:
+                              errors['array:'+type(exc).__name__]+=1
+              except Exception as exc:
+                  errors['function:'+type(exc).__name__]+=1
+              direct_counts.update(direct)
+              if direct:refs_by_function[fid]=direct
+              if objects or set(direct).intersection(target|{'engineering_phrase'}):
+                  matched_funcs.add(fid)
+                  findings.append((fid,dict(direct),objects[:20]))
+          print('LITERAL_DECODE_COUNTS',dict(counts))
+          print('DECODE_ERRORS',dict(errors))
+          print('OBJECT_KEY_CATEGORY_COUNTS',dict(key_counts))
+          print('OBJECT_VALUE_CATEGORY_COUNTS',dict(value_counts))
+          print('ARRAY_VALUE_CATEGORY_COUNTS',dict(array_counts))
+          print('DIRECT_OPERAND_CATEGORY_COUNTS',dict(direct_counts))
+          print('ENGINEERING_FUNCTION_COUNT',len(matched_funcs))
+          for fid,direct,objects in findings[:100]:
+              near=collections.Counter()
+              for other in edges[fid]:
+                  near.update(refs_by_function.get(other,{}))
+              print('ENGINEERING_FUNCTION',json.dumps({'function':fid,'direct':direct,'literals':objects,'adjacent_function_categories':dict(near)},sort_keys=True))
+          print('LIMITATION','A decoded static object is not proof of device support or live execution.')
+          print('AIRHOME_LITERAL_AUDIT_COMPLETE')
+          PY
+      - name: Identify ordinary data bridge names in decoded application
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/airhome-src /tmp/airhome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/airhome-src/sources
+          python - <<'PY'
+          import pathlib,re,collections
+          root=pathlib.Path('/tmp/airhome-src/sources')
+          known=re.compile(r'(?i)\b(?:midea|msmart|msdevice|greedevice|gree|airwell|airhome)\w*\b')
+          read=re.compile(r'(?i)^(?:get|read|query|refresh|observe|subscribe|addListener|on)[\w$]*(?:Device|Appliance|State|Status|Data|Property|Properties|Attribute|Attributes|Consumption|Power|Energy|Temperature|Datapoint|Event)[\w$]*$')
+          methods=re.compile(r'@(?:[\w.]+\.)?ReactMethod(?:\([^)]*\))?\s*(?:public|protected)?\s*(?:final\s+)?[\w.$<>?\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(')
+          total=0; relevant=0
+          for p in root.rglob('*.java'):
+              s=p.read_text(errors='replace')
+              if 'ReactMethod' not in s and 'ReactContextBaseJavaModule' not in s and 'NativeModule' not in s:continue
+              total+=1
+              flags=collections.Counter(x.group().lower() for x in known.finditer(s))
+              if not flags:continue
+              relevant+=1
+              names=sorted({x for x in methods.findall(s) if read.fullmatch(x)})
+              # Report names of ordinary read/event methods only, not auth or write APIs.
+              print('PROVIDER_BRIDGE',p.relative_to(root).as_posix(),'vendor_markers',sum(flags.values()),'read_event_methods',names[:40])
+          print('BRIDGE_CLASS_COUNTS',{'all':total,'provider_candidates':relevant})
+          print('AIRHOME_PROVIDER_BRIDGE_AUDIT_COMPLETE')
+          PY
