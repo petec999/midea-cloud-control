@@ -1,0 +1,62 @@
+name: AirHome defrost and runtime bridge classification
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-defrost-context.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Classify known defrost references and provider data names
+        run: |
+          python - <<'PY'
+          import collections,re,zipfile
+          # Only fixed public model/measurement/operation names and distances.
+          # Never publish bundle content, URLs, credentials or other literals.
+          families=['HDH','HDHC','Airwell','Midea','Gree','heatPump','heatpump',
+                    'airConditioner','airconditioner','waterHeater','dhw',
+                    'hydronic','pool','PAC','AC','waterTemperature','tankTemperature',
+                    'floorHeating','compressor','fanSpeed','indoorTemperature',
+                    'outdoorTemperature','targetTemperature','heating','cooling',
+                    'defrost','energy','consumption','power','status','alarm','mode']
+          markers=['NativeModules','MideaModule','GreeModule','AirwellModule',
+                   'getDevice','getDeviceList','getDevices','getDeviceInfo',
+                   'getDeviceStatus','getStatus','refreshDevice','getConsumption',
+                   'getEnergy','getHistory','getPower','getData','getProperties',
+                   'getProperty','getAttributes','getAttribute','subscribe',
+                   'addListener','removeListener','deviceState','deviceStatus',
+                   'deviceType','deviceModel','deviceData','properties','attributes',
+                   'datapoints','dataPoints','energyConsumption','powerConsumption']
+          def matches(raw,words):
+              pattern=rb'(?<![A-Za-z0-9_$])(?:'+b'|'.join(re.escape(x.encode()) for x in words)+rb')(?![A-Za-z0-9_$])'
+              return list(re.finditer(pattern,raw,re.I))
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              for item in z.infolist():
+                  if not item.filename.endswith('.bundle') or item.file_size>40*1024**2:continue
+                  raw=z.read(item)
+                  hermes=raw.startswith(bytes.fromhex('c61fbc03c103191f'))
+                  print('BUNDLE_FORMAT','Hermes bytecode' if hermes else 'other/unknown','bytes',len(raw))
+                  found=matches(raw,families)
+                  targets=[m for m in found if m.group().lower()==b'defrost']
+                  print('DEFROST_EXACT_COUNT',len(targets))
+                  for i,m in enumerate(targets):
+                      near=[(x.group().decode('ascii').lower(),x.start()-m.start()) for x in found if x is not m and abs(x.start()-m.start())<=1024]
+                      print('DEFROST_NEARBY_FIXED_NAMES',i,sorted(near,key=lambda x:abs(x[1]))[:40])
+                  print('BUNDLE_RUNTIME_BRIDGE_NAMES',dict(collections.Counter(m.group().decode('ascii').lower() for m in matches(raw,markers))))
+                  # Hermes string table adjacency is not call-flow or semantic evidence.
+                  print('NEIGHBORHOOD_LIMITATION','physical proximity only; no model attribution from adjacency')
+          print('AIRHOME_DEFROST_CLASSIFICATION_COMPLETE')
+          PY
