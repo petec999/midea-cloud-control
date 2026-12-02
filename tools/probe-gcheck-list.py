@@ -76,7 +76,7 @@ class GroupRequestTrace:
         return handler
 
 
-async def query_once(client, appliance_id):
+async def query_once(client, appliance_id, *, sdk_fields=False):
     """Fixed experimental metadata operation on an authenticated owned AC."""
     if type(client) is not NewCloudClient or client._cloud_name != "NetHome Plus":
         raise NewCloudError("read_not_allowed", stage="read_guard")
@@ -91,7 +91,10 @@ async def query_once(client, appliance_id):
         raise NewCloudError("read_not_allowed", stage="read_guard")
     fields = candidate_app2base_fields(aid, key=client._key, iv=client._iv)
     client._gcheck_group_list_attempted = True
-    result = await client._api_request(ENDPOINT, fields, stage="request")
+    if sdk_fields:
+        result = await client._api_request(ENDPOINT, fields, stage="request", sdk_app2base=sdk_fields)
+    else:
+        result = await client._api_request(ENDPOINT, fields, stage="request")
     if type(result) is not dict:
         raise NewCloudError("invalid_api_result", stage="reply")
     encrypted = result.get("returnData")
@@ -117,6 +120,7 @@ async def run(args):
     report = {
         "experiment": "gcheck_group_list_new",
         "endpoint_candidate": ENDPOINT,
+        "form_profile": "sdk_app2base" if args.sdk_fields else "generic",
         "status": "inconclusive",
         "login": "not_run",
         "membership": "not_run",
@@ -145,7 +149,7 @@ async def run(args):
         report["membership"] = "ok"
         stage = "group_list"
         report["group_list"] = "attempted"
-        groups = await asyncio.wait_for(query_once(client, aid), timeout + 5)
+        groups = await asyncio.wait_for(query_once(client, aid, sdk_fields=args.sdk_fields), timeout + 5)
         report["group_list"] = "ok"
         report["group_ids"] = list(groups)
         report["status"] = "completed"
@@ -171,6 +175,8 @@ def main():
     parser.add_argument("--device", default="Jaśminowa")
     parser.add_argument("--group-timeout", type=int, choices=(20, 45, 75), default=20,
                         help="Bounded timeout for the single metadata query")
+    parser.add_argument("--sdk-fields", action="store_true",
+                        help="Use the audited SDK common field set for this request only")
     parser.add_argument("--run-once", action="store_true",
                         help="Explicitly allow one fresh login and one metadata query")
     args = parser.parse_args()
