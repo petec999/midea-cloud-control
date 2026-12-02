@@ -41,3 +41,9 @@ The trace identifies RequestUtils imports of BaseRequest and MSmartDataCallback,
 - No outer HTTP route was resolved by this run. In particular, the SmartHome MAS proxy and the classic NetHome transparent-send must not be assumed interchangeable. No live call, Q18 data, runtimeItem contents, or passive behavior of singleGroup was established.
 
 The [regression run](https://github.com/petec999/midea-cloud-control/actions/runs/46816877121) passed. This is a static protocol discovery result, not a live integration test. The next narrow offline investigation is the exact SDK task-to-n3 call and n3 request construction, including the argument positions and explicitly matched public route constants. Do not retry the already exhausted C0/B1/C1/B5 probes.
+
+## Outer route audit (46818266040)
+
+[Completed n3 routing audit](https://github.com/petec999/midea-cloud-control/actions/runs/46818266040) establishes that `n3.a` is used for conversion of an SDK response/error object, not as the network request builder. The t3 task calls it with `f6VarE.b()`. The wrapper trace shows that the inherited three-argument BaseRequestUtils method supplies `SeverCons.SERVER_TYPE` as the first argument to its four-argument overload. RequestUtils constructs serialized BasePath and request data before calling that overload. The audit found neither the literal SmartHome MAS route nor the expected app2base route in the searched Java sources. It does not exclude other route names or strings not recovered by the decompiler.
+
+The next [focused f6 and raw DEX string-table audit](https://github.com/petec999/midea-cloud-control/actions/runs/46820116664) at commit d9f3df19 traces the task's f6 object and nearby request builders rather than n3, and independently searches route-shaped DEX strings. No source dumps, account data, cloud calls or HA changes are part of this audit. Actual numeric Q18 telemetry remains unverified.
