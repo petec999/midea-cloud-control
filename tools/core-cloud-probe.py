@@ -56,6 +56,11 @@ DIAGNOSTIC_VARIANTS = {
     "humidity_b1": "humidity", "louver_vertical_b1": "louver_vertical",
 }
 COMPARISON_VARIANTS.update(DIAGNOSTIC_VARIANTS)
+RELAY_VARIANTS = {
+    "state_full_relay": "state", "group1_full_relay": "group1",
+    "state_wait_relay": "state", "group1_wait_relay": "group1",
+}
+COMPARISON_VARIANTS.update(RELAY_VARIANTS)
 LAN_VARIANTS = {
     "lan_discovery": "discovery", "lan_state": "state", "lan_group1": "group1",
     "lan_group1_compact": "group1", "lan_group4_lua": "group4", "lan_group4_compact": "group4",
@@ -435,8 +440,11 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
                 discoverer = discover_appliance if discoverer is None else discoverer
                 lan_client_factory = LanReadClient if lan_client_factory is None else lan_client_factory
         if mode in COMPARISON_VARIANTS:
-            from cloud_new_transport import KnownReadCommand, raw_group4_measurements
-            if mode == "lan_discovery":
+            from cloud_new_transport import KnownReadCommand, RelayReadCommand, raw_group4_measurements
+            if mode in RELAY_VARIANTS:
+                variant_command = RelayReadCommand(mode)
+                shape, request_length = variant_command.source_shape, variant_command.request_length
+            elif mode == "lan_discovery":
                 variant_command = None
                 shape, request_length = "udp_discovery_fixed_ports", None
             elif mode in ("lan_state", "lan_group1"):

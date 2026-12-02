@@ -484,6 +484,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('baseline_stability', report)
                 self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 2])
 
+    async def test_relay_variants_use_only_one_differential_middle_read(self):
+        for variant, group in (("state_full_relay", False), ("group1_full_relay", True),
+                               ("state_wait_relay", False), ("group1_wait_relay", True)):
+            with self.subTest(variant=variant):
+                self.client.send_read.reset_mock()
+                self.client.send_read.side_effect = [response(), response(group), response()]
+                report, _ = await self.execute(variant)
+                commands = [call.args[1] for call in self.client.send_read.await_args_list]
+                self.assertEqual([type(command) for command in commands],
+                                 [ac.GetStateCommand, transport.RelayReadCommand, ac.GetStateCommand])
+                self.assertEqual(commands[1].variant, variant)
+                self.assertEqual(report["middle_status"], "ok")
+                self.assertEqual(report["requested_sequence"], ["state_before", variant, "state_after"])
+
     async def test_group_four_reports_only_raw_selected_values_without_physical_units(self):
         for variant in ('group4_lua', 'group4_compact', 'group4_uart',
                         'group4_iobroker', 'group4_nodered'):

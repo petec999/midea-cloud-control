@@ -223,6 +223,41 @@ class KnownReadCommand:
         return _known_read_frame(self.variant)
 
 
+_RELAY_READ_PROFILES = MappingProxyType({
+    "state_full_relay": ("state", "full"),
+    "group1_full_relay": ("group1", "full"),
+    "state_wait_relay": ("state", "wait"),
+    "group1_wait_relay": ("group1", "wait"),
+})
+
+
+def _relay_read_profile(variant):
+    if type(variant) is not str or variant not in _RELAY_READ_PROFILES:
+        raise NewCloudError("read_not_allowed", stage="read_guard")
+    return _RELAY_READ_PROFILES[variant]
+
+
+@dataclass(frozen=True, slots=True)
+class RelayReadCommand:
+    """Cloud-only differential experiment, never a caller-provided frame or flag."""
+
+    variant: str
+
+    def __post_init__(self):
+        _relay_read_profile(self.variant)
+
+    @property
+    def source_shape(self):
+        query, profile = _relay_read_profile(self.variant)
+        return "msmart_ng_" + query + "_relay_" + profile
+
+    @property
+    def request_length(self):
+        query, _ = _relay_read_profile(self.variant)
+        return len(read_command_frame(
+            ac.GetStateCommand() if query == "state" else ac.GetGroupDataCommand(1)))
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class LanCredentials:
     """Private in-memory LAN credentials, bound to one selected appliance."""
@@ -952,8 +987,17 @@ class NewCloudClient:
     async def send_read(self, appliance_id, command):
         # Rebuild allowlisted queries, so modified attributes or a monkeypatched
         # instance method cannot turn an accepted query object into a write.
-        frame = read_command_frame(command)
-        variant = command.variant if type(command) is KnownReadCommand else None
+        profile = None
+        if type(command) is RelayReadCommand:
+            query, profile = _relay_read_profile(command.variant)
+            # Same default AA read as the prior experiments; only the outer
+            # relay option changes. LAN read_command_frame still rejects this type.
+            frame = read_command_frame(
+                ac.GetStateCommand() if query == "state" else ac.GetGroupDataCommand(1))
+            variant = "state_lua" if query == "state" else "group1_compact"
+        else:
+            frame = read_command_frame(command)
+            variant = command.variant if type(command) is KnownReadCommand else None
         if not self._session_id or self._key is None or self._iv is None:
             raise NewCloudError("not_authenticated", stage="request")
         aid = _appliance_id(appliance_id)
@@ -964,10 +1008,14 @@ class NewCloudClient:
         self._message_id = (self._message_id + 1) & 0xFFFFFFFF
         order = _encrypt_text(_signed_csv(_wrap_m0(frame, aid, self._message_id)),
                               self._key, self._iv)
-        response = await self._api_request("/v1/appliance/transparent/send/new", {
+        params = {
             "applianceId": aid, "order": order, "funId": "0008",
-            "timestamp": "true", "isFull": "false",
-        }, stage="request")
+            "timestamp": "true", "isFull": "true" if profile == "full" else "false",
+        }
+        if profile == "wait":
+            params["waitResp"] = "true"
+        response = await self._api_request("/v1/appliance/transparent/send/new",
+                                           params, stage="request")
         reply = response.get("reply")
         if reply is None or reply == "":
             raise NewCloudError("missing_reply", stage="reply")
