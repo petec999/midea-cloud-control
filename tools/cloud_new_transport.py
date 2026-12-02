@@ -767,7 +767,21 @@ class NewCloudClient:
         self._key = self._iv = None
         self._appliances = None
 
-    async def _api_request(self, endpoint, extra, *, stage):
+    async def _api_request(self, endpoint, extra, *, stage, sdk_app2base=False):
+        # The authenticated d0 -> c0.a builder observed in NetHome Plus
+        # uses src/sessionId/format/stamp/language, not the login profile.
+        # This opt-in experiment is confined to the fixed group-list service.
+        if sdk_app2base:
+            if (endpoint != "/v1/app2base/data/transmit/new"
+                    or stage != "request"
+                    or self._cloud_name != "NetHome Plus"
+                    or not self._session_id
+                    or type(extra) is not dict
+                    or set(extra) != {"proType", "data"}
+                    or extra["proType"] != '{"serviceUrl":"/orac-check/gcheck/gid/list"}'
+                    or not isinstance(extra["data"], str)
+                    or not extra["data"]):
+                raise NewCloudError("read_not_allowed", stage="read_guard")
         data = {
             "appId": self._app_id, "format": "2", "clientType": "1",
             "language": "en_US", "src": self._app_id,
@@ -776,6 +790,9 @@ class NewCloudClient:
         }
         if self._session_id:
             data["sessionId"] = self._session_id
+        if sdk_app2base:
+            for field in ("appId", "clientType", "deviceId"):
+                data.pop(field)
         data.update(extra)
         data["sign"] = _sign(endpoint, data, self._app_key)
         if self._session is None:
