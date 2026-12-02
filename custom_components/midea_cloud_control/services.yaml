@@ -15,6 +15,14 @@ diagnostic_read:
               value: state
             - label: Group 1
               value: group1
+            - label: Q18 thermal
+              value: q18_thermal
+            - label: Q18 iCheck
+              value: q18_icheck
+            - label: Q18 power
+              value: q18_power
+            - label: Q18 humidity
+              value: q18_humidity
     entry_id:
       name: Integration entry ID
       description: Only needed when multiple Midea Cloud Control integration entries are loaded.
