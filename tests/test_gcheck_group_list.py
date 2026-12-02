@@ -5,7 +5,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from gcheck_group_list import group_list_parts, candidate_cbc_data, parse_group_list
+from gcheck_group_list import (group_list_parts, candidate_cbc_data,
+                               candidate_app2base_fields, parse_group_list)
 from cloud_new_transport import _decrypt_text
 
 class GroupListTests(unittest.TestCase):
@@ -20,6 +21,17 @@ class GroupListTests(unittest.TestCase):
         iv = b"fedcba9876543210"
         data = candidate_cbc_data("123", key=key, iv=iv)
         self.assertEqual(json.loads(_decrypt_text(data, key, iv)), {"applianceId": "123"})
+
+    def test_candidate_app2base_fields(self):
+        key = b"0123456789abcdef"
+        iv = b"fedcba9876543210"
+        fields = candidate_app2base_fields("123", key=key, iv=iv)
+        self.assertEqual(set(fields), {"proType", "data"})
+        self.assertEqual(json.loads(fields["proType"]), {
+            "serviceUrl": "/orac-check/gcheck/gid/list",
+        })
+        self.assertEqual(json.loads(_decrypt_text(fields["data"], key, iv)),
+                         {"applianceId": "123"})
 
     def test_reject_invalid_ids(self):
         for value in (True, 123, "", "001", "0", "123/456", "a", "1"*21):
