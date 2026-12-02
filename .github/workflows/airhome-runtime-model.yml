@@ -1,0 +1,120 @@
+name: AirHome runtime data model and commissioning token roles
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-runtime-model.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Decode verified application offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          bash /tmp/jadx-tool/bin/jadx -j 4 -d /tmp/airhome-src /tmp/airhome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/airhome-src/sources
+          python - <<'PY'
+          import collections, json, pathlib, re, struct, zipfile
+          root=pathlib.Path('/tmp/airhome-src/sources')
+          # Inventory only documented framework markers and public data-field names.
+          # Never publish full strings, raw payloads, embedded values, credentials,
+          # native code, decompiled source or account identifiers.
+          framework={
+              'Flutter':r'(?i)flutter|libapp\.so',
+              'ReactNative':r'(?i)reactnative|react-native|hermes|index\.android\.bundle',
+              'Xamarin':r'(?i)xamarin|monodroid|monoandroid|assemblies/',
+              'Cordova':r'(?i)cordova|capacitor|ionic',
+              'Unity':r'(?i)unity|il2cpp',
+              'NativeScript':r'(?i)nativescript|tns_modules',
+          }
+          data_names=[
+              'getConsumption','getPowerConsumption','getEnergyConsumption',
+              'getEnergyHistory','getPowerHistory','getDeviceConsumption',
+              'getDeviceEnergy','getDevicePower','energyConsumption',
+              'powerConsumption','instantaneousPower','realTimePower','realtimePower',
+              'consumptionHistory','energyHistory','powerHistory','energyUsage',
+              'electricityConsumption','electricityUsage','compressorFrequency',
+              'targetCompressorFrequency','compressorCurrent','compressorVoltage',
+              'compressorPower','indoorCoilTemperature','outdoorCoilTemperature',
+              'dischargePipeTemperature','defrost','defrostStatus','energyStatistics',
+              'powerStatistics','getDeviceStatus','getDeviceInfo','getDeviceList',
+              'appliance/transparent/send',
+          ]
+          fields=re.compile(r'(?i)(?<![\w$])(?:'+ '|'.join(re.escape(s) for s in data_names)+r')(?![\w$])')
+          framework_counts=collections.Counter()
+          asset_types=collections.Counter()
+          field_counts=collections.Counter()
+          # Known vendor host suffixes only. No account IDs, URL parameters or arbitrary literals.
+          host=re.compile(r'(?i)\b(?:[a-z0-9-]+\.)+(?:airwell\.com|airwell\.eu|airwell-res\.com|ma-maison-hybride\.fr|airhome\.fr|appsmb\.com|midea\.com(?:\.cn)?|midea\.cn)\b')
+          hosts=collections.Counter()
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              for item in z.infolist():
+                  name=item.filename
+                  for family,pattern in framework.items():
+                      if re.search(pattern,name):framework_counts[family]+=1
+                  if name.startswith('assets/'):
+                      asset_types[pathlib.PurePosixPath(name).suffix or '<none>']+=1
+                  if item.file_size>40*1024**2:continue
+                  if not name.startswith(('assets/','lib/')):continue
+                  if not name.endswith(('.js','.bundle','.json','.html','.so','.dll','.dat','.bin','.wasm','.xml')):continue
+                  raw=z.read(item)
+                  found=collections.Counter(m.group().lower() for m in fields.finditer(raw.decode('utf-8','ignore')))
+                  if found:
+                      print('RUNTIME_FIELD_FILE',pathlib.PurePosixPath(name).suffix or '<none>',dict(found))
+                      field_counts.update(found)
+                  hosts.update(m.group().lower() for m in host.finditer(raw.decode('utf-8','ignore')))
+          print('FRAMEWORK_FILE_MARKERS',dict(framework_counts))
+          print('ASSET_EXTENSION_COUNTS',dict(asset_types.most_common(30)))
+          print('RUNTIME_FIELD_COUNTS',dict(field_counts))
+          print('VENDOR_HOST_COUNTS',dict(hosts))
+          # Determine the type and call context of getToken in the already identified
+          # SDK. Show ONLY structural symbols, signatures and nearby fixed operation
+          # names. Do not recover, access or reproduce token values or key material.
+          sdk=root/'com/midea/iot/msmart'
+          symbol=r'[A-Za-z_$][\w$]*'
+          operations=re.compile(r'(?i)\b(?:pair|bind|config|connect|register|provision|handshake|verify|send|receive|read|write|callback|success|fail|wifi|ble|appliance|device)[A-Za-z_$0-9]*\b')
+          declaration=re.compile(r'\b(?:public|private|protected)\s+(?:(?:static|final|synchronized)\s+)*('+symbol+r'(?:\[\])?)\s+getToken\s*\(([^{};]*)\)')
+          calls=re.compile(r'\b('+symbol+r'(?:\.'+symbol+r'){0,3})\.getToken\s*\(')
+          n=0
+          for p in sdk.rglob('*.java'):
+              s=p.read_text(errors='replace')
+              if 'getToken' not in s:continue
+              rel=p.relative_to(root).as_posix()
+              for m in declaration.finditer(s):
+                  print('TOKEN_GETTER_SIGNATURE',rel,'return_type',m.group(1),'parameter_count',len([x for x in m.group(2).split(',') if x.strip()]))
+              for m in calls.finditer(s):
+                  if n>=60:break
+                  n+=1
+                  receiver=m.group(1)
+                  around=s[max(0,m.start()-280):min(len(s),m.end()+280)]
+                  around=re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',' ',around)
+                  context=sorted(set(operations.findall(around)))[:25]
+                  simple=receiver.rsplit('.',1)[-1]
+                  types=sorted(set(re.findall(r'\b('+symbol+r')\s+'+re.escape(simple)+r'\s*(?:[;=,)]|$)',s)))[:8]
+                  print('TOKEN_CALL_CONTEXT',rel,'receiver',receiver,'candidate_types',types,'operations',context)
+          print('TOKEN_CALL_COUNT',n)
+          # Fixed engineering-data fields and method names in app code, counted
+          # separately from third-party SDK classes; no string values are output.
+          for p in root.rglob('*.java'):
+              s=p.read_text(errors='replace')
+              found=collections.Counter(m.group().lower() for m in fields.finditer(s))
+              if found:
+                  rel=p.relative_to(root).as_posix()
+                  print('JAVA_DATA_FIELD_CLASS',rel,dict(found))
+          print('AIRHOME_RUNTIME_MODEL_AUDIT_COMPLETE')
+          PY
