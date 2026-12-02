@@ -16,6 +16,7 @@ from midealocal.cloud import SUPPORTED_CLOUDS, get_midea_cloud
 from msmart.device.AC.command import GetGroupDataCommand, GetStateCommand, Group1Response, Response, SetStateCommand, StateResponse, ToggleDisplayCommand
 
 from .protocol import transparent_send
+from .q18_read import MODES, build_frame, inspect_reply
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -129,7 +130,7 @@ class MideaCloudClient:
         serializes reads with polling and actuator commands. No payload, IDs or
         account details are returned through the HA service response.
         """
-        if mode not in ("state", "group1"):
+        if mode not in ("state", "group1", *MODES):
             raise ValueError("Unsupported diagnostic mode")
         async with self._lock:
             if mode == "state":
@@ -148,6 +149,14 @@ class MideaCloudClient:
                         "error_code": getattr(response, "error_code", None),
                     },
                 }
+            if mode in MODES:
+                try:
+                    reply = await asyncio.wait_for(transparent_send(
+                        self._cloud, appliance_id, build_frame(mode), self._app_key), 25)
+                    values = inspect_reply(reply)
+                except Exception as err:
+                    raise CloudError(f"Q18 diagnostic failed ({type(err).__name__})") from None
+                return {"status": "ok", "mode": mode, "session": "integration_shared", "values": values}
             response = await self._send(appliance_id, GetGroupDataCommand(1))
             if not isinstance(response, Group1Response):
                 raise CloudError("Group1 returned no matching decoded response")
