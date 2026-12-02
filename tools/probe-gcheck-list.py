@@ -15,6 +15,9 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import time
+
+import aiohttp
 
 from cloud_new_transport import NewCloudClient, NewCloudError, _decrypt_text
 from gcheck_group_list import candidate_app2base_fields, parse_group_list
@@ -26,6 +29,51 @@ spec = importlib.util.spec_from_file_location(
     "_gcheck_probe_helpers", Path(__file__).with_name("probe-cloud-new.py"))
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
+
+class GroupRequestTrace:
+    """Record timing and HTTP status only, never URL, headers or body."""
+
+    def __init__(self):
+        self.events = []
+        self.config = aiohttp.TraceConfig()
+        self.config.on_request_start.append(self.start)
+        for signal, label in (
+            (self.config.on_connection_queued_start, "connection_queued"),
+            (self.config.on_connection_create_start, "connecting"),
+            (self.config.on_connection_create_end, "connected"),
+            (self.config.on_connection_reuseconn, "connection_reused"),
+            (self.config.on_request_headers_sent, "request_headers_sent"),
+            (self.config.on_request_chunk_sent, "request_body_chunk_sent"),
+            (self.config.on_request_end, "response_headers_received"),
+            (self.config.on_request_exception, "request_exception"),
+        ):
+            signal.append(self.callback(label))
+
+    async def start(self, session, ctx, params):
+        ctx.gcheck = params.url.path == ENDPOINT
+        if ctx.gcheck:
+            ctx.started = time.monotonic()
+            self.record(ctx, "request_started")
+
+    def record(self, ctx, name, **details):
+        if not getattr(ctx, "gcheck", False) or len(self.events) >= 24:
+            return
+        if name == "request_body_chunk_sent" and any(
+                e["event"] == name for e in self.events):
+            return
+        self.events.append({
+            "event": name,
+            "elapsed_seconds": round(time.monotonic() - ctx.started, 3),
+            **details,
+        })
+
+    def callback(self, label):
+        async def handler(session, ctx, params):
+            if label == "response_headers_received":
+                self.record(ctx, label, http_status=int(params.response.status))
+            else:
+                self.record(ctx, label)
+        return handler
 
 
 async def query_once(client, appliance_id):
@@ -77,11 +125,17 @@ async def run(args):
         "active_check_started": False,
     }
     client = None
+    trace = GroupRequestTrace()
+    timeout = args.group_timeout
+    report["group_timeout_seconds"] = timeout
     stage = "configuration"
     try:
         creds = helpers.load_ha_credentials(args.ha_config, args.device, "NetHome Plus")
         client = NewCloudClient(creds.account, creds.password,
-                                cloud_name="NetHome Plus", region="global", timeout=20)
+                                cloud_name="NetHome Plus", region="global", timeout=timeout)
+        client._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=timeout, connect=15, sock_connect=15),
+            trust_env=False, trace_configs=[trace.config])
         stage = "login"
         await asyncio.wait_for(client.login(), 50)
         report["login"] = "ok"
@@ -90,12 +144,15 @@ async def run(args):
         aid = helpers.choose_appliance(appliances, creds, args.device)
         report["membership"] = "ok"
         stage = "group_list"
-        groups = await asyncio.wait_for(query_once(client, aid), 25)
+        report["group_list"] = "attempted"
+        groups = await asyncio.wait_for(query_once(client, aid), timeout + 5)
         report["group_list"] = "ok"
         report["group_ids"] = list(groups)
         report["status"] = "completed"
     except Exception as exc:
         report["failure"] = helpers.safe_error(exc, stage)
+        if stage == "group_list":
+            report["group_list"] = report["failure"]["status"]
     finally:
         if client is not None:
             report["http_requests_attempted"] = client.api_request_count
@@ -104,6 +161,7 @@ async def run(args):
                 await client.close()
             except Exception:
                 report["cleanup"] = "failed"
+    report["group_http_trace"] = trace.events
     return report
 
 
@@ -111,6 +169,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ha-config", default="/config")
     parser.add_argument("--device", default="Jaśminowa")
+    parser.add_argument("--group-timeout", type=int, choices=(20, 45, 75), default=20,
+                        help="Bounded timeout for the single metadata query")
     parser.add_argument("--run-once", action="store_true",
                         help="Explicitly allow one fresh login and one metadata query")
     args = parser.parse_args()
