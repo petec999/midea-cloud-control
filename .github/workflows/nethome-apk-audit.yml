@@ -9,7 +9,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Fetch and verify archived package
         run: |
@@ -33,4 +33,54 @@ jobs:
                       matches=set(re.findall(rb'/[A-Za-z0-9_/-]*(?:icheck|checkMore|checkSummary|checkDetail|compressorFrequency|history/detail)[A-Za-z0-9_/-]*',data,re.I))
                       if matches:
                           print(f.filename, [m.decode('ascii') for m in sorted(matches) if len(m)<200][:80])
+          PY
+      - name: Trace diagnostic classes and endpoint declarations
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+          python - <<'PY'
+          import pathlib, re
+          root = pathlib.Path('/tmp/nethome-src/sources')
+          paths = sorted(root.rglob('*.java'))
+          print('Java files:', len(paths))
+          if not paths:
+              raise SystemExit('No decompiled source')
+          endpoint = re.compile(r'/(?:acCheck|orac-check/icheck)/[A-Za-z0-9_/-]+', re.I)
+          field = re.compile(r'\b(?:[A-Za-z_][A-Za-z0-9_]*(?:compressor|evaporator|condenser|exhaust|frequency|defrost)[A-Za-z0-9_]*|(?:compressor|evaporator|condenser|exhaust|frequency|defrost)[A-Za-z0-9_]*)\b', re.I)
+          token = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]{0,80}\b')
+          member = re.compile(r'\b(?:public|private|protected)\s+(?:(?:static|final|abstract|synchronized)\s+)*(?:[A-Za-z0-9_.$<>?,\[\] ]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
+          allowed_routes = re.compile(r'/(?:v[0-9]+/(?:app2base|appliance)/[A-Za-z0-9_/-]+|mas/v[0-9]+/app/proxy)', re.I)
+          for p in paths:
+              try:
+                  s=p.read_text(errors='replace')
+              except OSError:
+                  continue
+              eps=sorted(set(endpoint.findall(s)))
+              rel=p.relative_to(root).as_posix()
+              relevant=bool(re.search(r'(?:/icheck/|/check/|/carrier/|CheckDetails|CheckDetail|CheckSummary)',rel,re.I)) and ('midea/' in rel)
+              if not (eps or relevant):
+                  continue
+              # Output only identifiers, documented-style paths and argument names.
+              # No source bodies, headers, credentials, or arbitrary string constants.
+              print('CLASS',rel)
+              if eps:
+                  print(' endpoints:', ', '.join(eps[:30]))
+              routes=sorted(set(allowed_routes.findall(s)))
+              if routes:
+                  print(' routes:', ', '.join(routes[:15]))
+              methods=sorted(set(member.findall(s)))
+              if methods:
+                  print(' methods:', ', '.join(methods[:45]))
+              fields=sorted(set(field.findall(s)))
+              if fields:
+                  print(' telemetry identifiers:', ', '.join(fields[:45]))
+              params=sorted(set(re.findall(r'@(?:Field|Query|Part|SerializedName)\("([A-Za-z_][A-Za-z0-9_]{0,64})"\)',s)))
+              if params:
+                  print(' parameter names:', ', '.join(params[:60]))
           PY
