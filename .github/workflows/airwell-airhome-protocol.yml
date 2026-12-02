@@ -1,0 +1,112 @@
+name: Airwell AirHome supported protocol inventory
+on:
+  push:
+    paths:
+      - '.github/workflows/airwell-airhome-protocol.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Inspect public SDK references and protocol-family metadata
+        run: |
+          python - <<'PY'
+          import collections,re,struct,zipfile
+          terms = {
+              'HDH':r'(?i)(?<![A-Z0-9])HDH(?![A-Z0-9])',
+              'Q18':r'(?i)(?:00000Q18|AW-HDH012-N91|MSABBU-12HRFNX)',
+              'Midea':r'(?i)midea|appsmb|nethome|msmart',
+              'Gree':r'(?i)gree|ewpe',
+              'Airwell':r'(?i)airwell|airhome',
+              'Bluetooth':r'(?i)BluetoothGatt|BluetoothLeScanner|BluetoothDevice|BluetoothAdapter',
+              'WifiAP':r'(?i)WifiNetworkSpecifier|WifiConfiguration|requestNetwork|bindProcessToNetwork',
+              'LocalSocket':r'(?i)DatagramSocket|DatagramPacket|MulticastSocket',
+              'MQTT':r'(?i)mqtt',
+              'HTTP':r'(?i)HttpURLConnection|okhttp|retrofit',
+              'Energy':r'(?i)energyConsumption|powerConsumption|instantaneousPower|consumptionHistory',
+              'Engineering':r'(?i)compressorFrequency|compressor_frequency|coilTemperature|coil_temperature|defrost|dischargeTemperature',
+              'NetHomeTokenAPI':r'/v1/iot/secure/getToken',
+              'NetHomeRelay':r'/v1/appliance/transparent/send',
+          }
+          patterns={k:re.compile(v) for k,v in terms.items()}
+          def scan_dex(raw):
+              if not raw.startswith(b'dex\n') or len(raw)<112:return {},0
+              count,offset=struct.unpack_from('<II',raw,56)
+              classes=struct.unpack_from('<I',raw,96)[0]
+              if count>2_000_000 or offset+4*count>len(raw):return {},0
+              result=collections.Counter()
+              for i in range(count):
+                  at=struct.unpack_from('<I',raw,offset+4*i)[0]
+                  for _ in range(5):
+                      if at>=len(raw):break
+                      b=raw[at];at+=1
+                      if b<128:break
+                  end=raw.find(b'\0',at,min(at+1024,len(raw)))
+                  if end<0:continue
+                  s=raw[at:end].decode('utf-8','ignore')
+                  for name,pattern in patterns.items():
+                      if pattern.search(s):result[name]+=1
+              return result,classes
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              all_counts=collections.Counter()
+              for info in z.infolist():
+                  if re.fullmatch(r'classes\d*\.dex',info.filename):
+                      counts,classes=scan_dex(z.read(info))
+                      all_counts.update(counts)
+                      print('DEX',info.filename,'classes',classes,'reference_counts',dict(counts))
+              print('DEX_TOTALS',dict(all_counts))
+              assets=collections.Counter()
+              for info in z.infolist():
+                  if not info.filename.startswith('assets/') or info.file_size>40*1024*1024:continue
+                  if not info.filename.endswith(('.js','.bundle','.json','.html','.dll','.dat')):continue
+                  raw=z.read(info)
+                  found={k:len(list(p.finditer(raw.decode('utf-8','ignore')))) for k,p in patterns.items()}
+                  assets.update(found)
+              print('ASSET_REFERENCE_COUNTS',dict(assets))
+          PY
+      - name: Identify app architecture and relevant public component names
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          bash /tmp/jadx-tool/bin/jadx -j 4 -d /tmp/airhome-src /tmp/airhome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/airhome-src/sources
+          python - <<'PY'
+          import pathlib,re,collections,xml.etree.ElementTree as ET,json
+          root=pathlib.Path('/tmp/airhome-src')
+          files=list((root/'sources').rglob('*.java'))
+          print('SOURCE_FILES',len(files))
+          manifest=root/'resources'/'AndroidManifest.xml'
+          if manifest.exists():
+              try:
+                  tree=ET.parse(manifest).getroot()
+                  ns='{http://schemas.android.com/apk/res/android}'
+                  sdk=tree.find('uses-sdk')
+                  print('MANIFEST',json.dumps({'package':tree.get('package'),'target_sdk':sdk.get(ns+'targetSdkVersion') if sdk is not None else None}))
+              except ET.ParseError:print('MANIFEST_UNREADABLE')
+          sdk_names=re.compile(r'(?i)midea|msmart|netconfig|nethome|airwell|airhome|gree|provision|flutter|reactnative|capacitor|cordova')
+          network=re.compile(r'(?i)WifiNetworkSpecifier|bindProcessToNetwork|DatagramSocket|BluetoothGatt|retrofit|okhttp|mqtt')
+          items=[]
+          for p in files:
+              name=p.relative_to(root/'sources').as_posix()
+              if not sdk_names.search(name):continue
+              count=collections.Counter(network.findall(p.read_text(errors='replace')))
+              if count:items.append((name,count))
+          for name,count in sorted(items,key=lambda t:(-sum(t[1].values()),t[0]))[:50]:
+              print('COMPONENT',name,dict(count))
+          print('MATCHED_COMPONENTS',len(items))
+          print('AIRHOME_INVENTORY_COMPLETE')
+          PY
