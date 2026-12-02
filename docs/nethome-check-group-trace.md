@@ -53,3 +53,9 @@ The next [focused f6 and raw DEX string-table audit](https://github.com/petec999
 [Completed f6 / DEX audit](https://github.com/petec999/midea-cloud-control/actions/runs/46820116664) finds that f6 is an asynchronous result wrapper, not the HTTP builder: f6.b obtains a d6 result from AsyncTask.get. The t3 task first invokes the three-argument a method on its member b, declared as type d0. This is the next concrete request-path target.
 
 The independent DEX string-table inventory finds `app2base/data/transmit` and `app2base/data/transmit/new` (without leading slashes) in classes3.dex; the two gcheck routes are in classes2.dex. The earlier exact Java search missed these relative strings. The presence of these strings alone does not establish which path d0 selects, the base URL, authentication compatibility, or whether the Q18 returns numeric telemetry. No live cloud request or device changes were made.
+
+## d0 request builder (46820599485)
+
+The [completed d0 trace](https://github.com/petec999/midea-cloud-control/actions/runs/46820599485) identifies the three-String overload `d0.a(str, str2, str3)` as the entry point returning `AppToBaseDataTransmitResult`. Its builder `d0.b(str, str2, str3)` constructs a c6 request using route constant `d.a.h`, adds a field whose value is str2, and puts the result of `u2.b(str3, this.u.g(...), this.u.f(...))` in the `data` field. The first field's name, key/IV roles, route constant's runtime selection and complete outer HTTP/session envelope remain unresolved in this trace. The relative app2base route strings also occur in SDK class d.java.
+
+The [focused envelope audit](https://github.com/petec999/midea-cloud-control/actions/runs/46821031941) (commit b2e3d220) is now submitted to resolve these specific remaining details. This is offline inspection of the vendor APK, not a successful live gcheck request. The SmartHome implementation is an independent reference, not proof of NetHome Plus session compatibility.
