@@ -28,7 +28,7 @@ from msmart.lan import LAN, Security, AuthenticationError, ProtocolError, _LanPr
 
 from cloud_new_transport import (
     KnownReadCommand, LanCredentials, MAX_LAN_TOKEN_BYTES, NewCloudError,
-    _decode_response, read_command_frame,
+    _decode_response, _lan_udpid, read_command_frame,
 )
 
 
@@ -95,12 +95,13 @@ class DiscoveredAppliance:
     protocol_model_code: str | None = None
     protocol_subtype: int | None = None
     model_metadata_conflict: bool = False
+    v3_trailer_relation: str | None = None
 
     def __repr__(self):
         return "DiscoveredAppliance(<redacted>)"
 
     def safe_summary(self):
-        return {
+        result = {
             "status": "discovered", "lan_version": self.version,
             "device_type": 0xAC,
             "udp_datagrams_sent": self.udp_datagrams_sent,
@@ -110,6 +111,9 @@ class DiscoveredAppliance:
             "protocol_subtype": self.protocol_subtype,
             "model_metadata_conflict": self.model_metadata_conflict,
         }
+        if self.v3_trailer_relation is not None:
+            result["v3_trailer_relation"] = self.v3_trailer_relation
+        return result
 
 
 def _validated_inner_packet(packet, expected_id):
@@ -179,6 +183,28 @@ def _parse_discovery(data, sender_ip, expected_id):
     return host, port, version, reported_ip != host, model_code, subtype
 
 
+def _trailer_relation(data, expected_id):
+    """Classify an already validated V3 discovery trailer without retaining it.
+
+    Cyborg2017/midea_smart_home commit 6b224fcd interprets the last 16 bytes
+    as a factory UDP ID on newer modules. That interpretation is not proven
+    on Q18. The outer trailer is outside the validated inner envelope.
+    Never use this classification to authenticate or publish the raw ID.
+    """
+    trailer = data[-16:]
+    if not any(trailer):
+        return "all_zero"
+    little = hmac.compare_digest(trailer, bytes.fromhex(_lan_udpid(expected_id, "little")))
+    big = hmac.compare_digest(trailer, bytes.fromhex(_lan_udpid(expected_id, "big")))
+    if little and big:
+        return "derived_both"
+    if little:
+        return "derived_little"
+    if big:
+        return "derived_big"
+    return "different"
+
+
 class _DiscoveryProtocol(asyncio.DatagramProtocol):
     def __init__(self, expected_id):
         self.expected_id = expected_id
@@ -193,6 +219,7 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.protocol_model_code = None
         self.protocol_subtype = None
         self.model_metadata_conflict = False
+        self.v3_trailer_relation = None
 
     def connection_made(self, transport):
         self.transport = transport
@@ -218,6 +245,12 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
             self.ambiguous = True
         elif self.match is None:
             self.match = endpoint
+        if result[2] == 3:
+            relation = _trailer_relation(data, self.expected_id)
+            if self.v3_trailer_relation is None:
+                self.v3_trailer_relation = relation
+            elif self.v3_trailer_relation != relation:
+                self.v3_trailer_relation = "mixed_observations"
         if not self.model_metadata_conflict:
             for name, value in zip(("protocol_model_code", "protocol_subtype"), result[4:6]):
                 previous = getattr(self, name)
@@ -271,7 +304,8 @@ async def discover_appliance(expected_appliance_id, timeout=3):
     return DiscoveredAppliance(host, port, identifier, version,
                                protocol.matching_responses, protocol.sent, _DISCOVERY_PROOF,
                                protocol.advertised_ip_mismatch, protocol.protocol_model_code,
-                               protocol.protocol_subtype, protocol.model_metadata_conflict)
+                               protocol.protocol_subtype, protocol.model_metadata_conflict,
+                               protocol.v3_trailer_relation)
 
 
 def _reply_expectation(frame):
