@@ -1,0 +1,131 @@
+name: NetHome gcheck transport audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-gcheck-transport.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Resolve SDK transport for gcheck
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          symbol=r'[A-Za-z_$][A-Za-z0-9_$]*'
+          secret=re.compile(r'password|secret|credential|cookie|signature|access.?token|session.?key|private.?key|app.?key',re.I)
+          anchors=re.compile(r'sendDataToBaseServer|/v1/app2base/data/transmit|/mas/v[0-9]+/app/proxy|/orac-check/gcheck/|URL_QUERY_GROUP_LIST|URL_QUERY_SINGLE_GROUP')
+          path_re=re.compile(r'^/?(?:[A-Za-z0-9_-]+/){1,9}[A-Za-z0-9_-]+/?$')
+          interesting_path=re.compile(r'check|group|app2base|proxy|transmit|transport|baseServer',re.I)
+          scrub=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def mask(s):
+              return scrub.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def safe_name(s):
+              return s if not secret.search(s) else '<redacted-symbol>'
+          def safe_string(s):
+              if secret.search(s): return '<string>'
+              if path_re.fullmatch(s) and interesting_path.search(s): return 'path:'+s
+              if s in ('/','/orac-','http','https','POST','GET','application/json','/v1/','/mas/'): return 'literal:'+s
+              if re.fullmatch(r'https://[A-Za-z0-9.-]+\.(?:appsmb\.com|midea\.com|midea\.cn|midea\.com\.cn)(?::[0-9]{2,5})?',s): return 'vendor-host:'+s
+              if s in ('serviceUrl','param','params','data','appId','userId','applianceId','groupId','lang','runtimeItem','checkResult','groupList','url','path','alias','method','body'): return 'field:'+s
+              return '<string>'
+          def arguments(s,start):
+              pos=start; depth=0; quote=None; esc=False; out=[]
+              for i in range(start,len(s)):
+                  ch=s[i]
+                  if quote:
+                      if esc: esc=False
+                      elif ch=='\\': esc=True
+                      elif ch==quote: quote=None
+                      continue
+                  if ch in ('"',"'"): quote=ch
+                  elif ch in '([{': depth+=1
+                  elif ch==')' and depth==0:
+                      return out+[s[pos:i]]
+                  elif ch in ')]}': depth-=1
+                  elif ch==',' and depth==0:
+                      out.append(s[pos:i]);pos=i+1
+              return []
+          def arg(a):
+              a=a.strip()
+              if not a: return '<empty>'
+              if a.startswith('"') and a.endswith('"'): return safe_string(a[1:-1])
+              if secret.search(a): return '<redacted-expression>'
+              if re.fullmatch(r'[\w.$]+',a): return 'symbol:'+a
+              if re.fullmatch(r'[0-9]{1,3}',a): return 'number:'+a
+              call=re.match(r'(?:new\s+)?([\w.$]+)\s*\(',a)
+              if call: return 'call:'+safe_name(call.group(1))
+              return '<expression>'
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?)\s+('+symbol+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          calls=re.compile(r'(?<![\w$])('+symbol+r'(?:\s*\.\s*'+symbol+r')*)\s*\(')
+          interesting_call=re.compile(r'request|send|execute|transport|proxy|baseServer|group|check|startsWith|contains|endsWith|toJSONString|put|callback|url|path|api|sdkmanager|builder|post|invoke|dispatch',re.I)
+          def unique(xs): return list(dict.fromkeys(xs))
+          selected=[]
+          for p in sorted(root.rglob('*.java')):
+              try: s=p.read_text(errors='replace')
+              except OSError: continue
+              if p.name in ('CheckHelper.java','RequestUtils.java','TransportManager.java','GroupResponse.java','GroupListResponse.java') or anchors.search(s):
+                  selected.append((p,s))
+          print('SDK trace classes:',len(selected))
+          if not any(p.name=='CheckHelper.java' for p,s in selected): raise SystemExit('Missing CheckHelper')
+          if not any(p.name=='RequestUtils.java' for p,s in selected): raise SystemExit('Missing RequestUtils')
+          for p,s in selected[:100]:
+              masked=mask(s)
+              print('SDK CLASS',p.relative_to(root))
+              for v in unique(re.findall(r'"([^"\n]{1,180})"',s)):
+                  sv=safe_string(v)
+                  if sv.startswith(('path:','vendor-host:')): print(' route',sv)
+              for m in decl.finditer(masked):
+                  name=m.group(1)
+                  if name in ('if','for','while','catch','switch','try'): continue
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(masked)):
+                      ch=masked[end]
+                      if ch=='{': depth+=1
+                      elif ch=='}':
+                          depth-=1
+                          if depth==0: break
+                  if depth: continue
+                  body=s[start:end];code=masked[start:end]
+                  if not (anchors.search(body) or (p.name in ('RequestUtils.java','TransportManager.java') and interesting_call.search(name)) or (p.name=='CheckHelper.java' and re.search(r'fetchGroupList|getSingleGroupObservable',name))):
+                      continue
+                  print(' METHOD',safe_name(name))
+                  # Print parameter names/types only, never default values or secrets.
+                  params=[]
+                  for part in m.group(2).split(','):
+                      words=re.findall(symbol,part)
+                      if words: params.append(' '.join(safe_name(x) for x in words))
+                  if params: print('  parameters:',', '.join(params[:12]))
+                  seen=set()
+                  for cm in calls.finditer(code):
+                      callee=re.sub(r'\s+','',cm.group(1))
+                      if not interesting_call.search(callee) or secret.search(callee): continue
+                      args=arguments(body,cm.end())
+                      entry=callee+'('+', '.join(arg(a) for a in args[:10])+')'
+                      if entry not in seen:
+                          print('  call:',entry);seen.add(entry)
+                      if len(seen)>=65: break
+          PY
