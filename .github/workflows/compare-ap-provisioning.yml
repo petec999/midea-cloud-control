@@ -1,0 +1,111 @@
+name: Compare verified NetHome Plus and SmartHome AP provisioning
+on:
+  push:
+    paths:
+      - '.github/workflows/compare-ap-provisioning.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Fetch and verify the previously audited APK versions
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          case "$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected NetHome archive hash"; exit 1 ;;
+          esac
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/smarthome.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/smarthome.xapk' | sha256sum -c
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          unzip -p /tmp/smarthome.xapk com.midea.ai.overseas.apk > /tmp/smarthome.apk
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+      - name: Decode application sources and manifests offline
+        run: |
+          for app in nethome smarthome; do
+            bash /tmp/jadx-tool/bin/jadx -j 4 -d "/tmp/$app-src" "/tmp/$app.apk" >"/tmp/$app-jadx.log" 2>&1 || true
+            test -d "/tmp/$app-src/sources"
+          done
+      - name: Compare AP network selection, socket binding, permissions and error category
+        run: |
+          python - <<'PY'
+          import collections, json, pathlib, re, xml.etree.ElementTree as ET
+          android = '{http://schemas.android.com/apk/res/android}'
+          # Only fixed API identifiers, counts, filenames and app metadata are reported.
+          # No credentials, APKs, source bodies, constants or network captures are uploaded.
+          methods = [
+              'WifiNetworkSpecifier', 'WifiNetworkSuggestion', 'WifiConfiguration',
+              'addNetwork', 'enableNetwork', 'disableNetwork', 'removeNetwork',
+              'getConnectionInfo', 'getConfiguredNetworks', 'getScanResults',
+              'requestNetwork', 'registerNetworkCallback', 'unregisterNetworkCallback',
+              'bindProcessToNetwork', 'setProcessDefaultNetwork', 'getBoundNetworkForProcess',
+              'getSocketFactory', 'bindSocket', 'getActiveNetwork', 'getAllNetworks',
+              'onAvailable', 'onLost', 'onUnavailable', 'TRANSPORT_WIFI',
+              'NET_CAPABILITY_INTERNET', 'NET_CAPABILITY_VALIDATED',
+              'DatagramSocket', 'DatagramPacket', 'MulticastSocket',
+              'SocketTimeoutException', 'getDhcpInfo', 'getLinkProperties', 'getSSID',
+              'NEARBY_WIFI_DEVICES', 'ACCESS_LOCAL_NETWORK', 'ACCESS_FINE_LOCATION',
+          ]
+          pattern = re.compile(r'\b(' + '|'.join(methods) + r')\b')
+          provision = re.compile(
+              r'(?i)netconfig|net_config|networkconfig|apconfig|softap|provision|'
+              r'configwifi|wificonfig|wifi_config|connectap|apconnect|'
+              r'netconfig_fail_description7|114011|error_conf_list'
+          )
+          permissions = {'INTERNET','ACCESS_NETWORK_STATE','CHANGE_NETWORK_STATE',
+              'ACCESS_WIFI_STATE','CHANGE_WIFI_STATE','ACCESS_FINE_LOCATION',
+              'ACCESS_COARSE_LOCATION','NEARBY_WIFI_DEVICES','ACCESS_LOCAL_NETWORK',
+              'BLUETOOTH_SCAN','BLUETOOTH_CONNECT'}
+          def manifest(root):
+              p = root/'resources'/'AndroidManifest.xml'
+              if not p.exists():
+                  print('MANIFEST_NOT_DECODED'); return
+              try: m = ET.parse(p).getroot()
+              except ET.ParseError:
+                  print('MANIFEST_PARSE_FAILED'); return
+              sdk = m.find('uses-sdk')
+              print('MANIFEST',json.dumps({
+                  'package':m.get('package'),
+                  'targetSdk':None if sdk is None else sdk.get(android+'targetSdkVersion'),
+                  'minSdk':None if sdk is None else sdk.get(android+'minSdkVersion'),
+                  'permissions': sorted({
+                      n.get(android+'name','').split('.')[-1]
+                      for n in m if n.tag.startswith('uses-permission')
+                      and n.get(android+'name','').split('.')[-1] in permissions
+                  }),
+              }))
+          results = {}
+          for app in ('nethome','smarthome'):
+              print('APP',app)
+              root=pathlib.Path('/tmp/'+app+'-src')
+              manifest(root)
+              all_counts=collections.Counter()
+              provision_counts=collections.Counter()
+              relevant=[]
+              for p in (root/'sources').rglob('*.java'):
+                  try: s=p.read_text(errors='replace')
+                  except OSError: continue
+                  c=collections.Counter(pattern.findall(s))
+                  if not c: continue
+                  all_counts.update(c)
+                  relpath=p.relative_to(root/'sources').as_posix()
+                  if provision.search(relpath) or provision.search(s):
+                      provision_counts.update(c)
+                      relevant.append((relpath,c))
+              for n,c in sorted(provision_counts.items()):
+                  print('PROVISION_API',app,n,c)
+              for path,c in sorted(relevant,key=lambda t:(-sum(t[1].values()),t[0]))[:45]:
+                  print('CANDIDATE_CLASS',app,path,json.dumps(dict(sorted(c.items()))))
+              print('ALL_API_COUNTS',app,json.dumps(dict(sorted(all_counts.items()))))
+              print('PROVISION_CLASS_COUNT',app,len(relevant))
+              results[app]=set(provision_counts)
+          print('ONLY_NETHOME_PROVISION_APIS',sorted(results['nethome']-results['smarthome']))
+          print('ONLY_SMARTHOME_PROVISION_APIS',sorted(results['smarthome']-results['nethome']))
+          print('AP_PROVISION_COMPARISON_COMPLETE')
+          PY
