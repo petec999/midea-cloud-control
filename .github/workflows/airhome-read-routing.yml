@@ -1,0 +1,92 @@
+name: AirHome provider and authenticated read routing
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-read-routing.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Decode verified application offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          bash /tmp/jadx-tool/bin/jadx -j 4 -d /tmp/airhome-src /tmp/airhome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/airhome-src/sources
+          python - <<'PY'
+          import collections,pathlib,re,zipfile,struct
+          root=pathlib.Path('/tmp/airhome-src/sources')
+          # Inspect app-level provider dispatch, not secret values or session data.
+          # The HDH already speaks Midea; Gree support in a multi-vendor app is not
+          # evidence that this device can use the Gree transport.
+          terms = {
+              'provider': r'\b(?:Midea|Gree|MSmart|MSDevice|MSmartSDK|MideaDevice|GreeDevice)[\w$]*\b',
+              'midea_native': r'\b(?:MSDevice|MSmartSDK|MSDeviceConfigAdapter|MSDeviceManager|MSDeviceConfig|MSmartDataCallback|MSDeviceCallback)\b',
+              'read': r'\b(?:getDeviceState|getDeviceStatus|getApplianceStatus|getDeviceInfo|getDeviceList|queryDevice|queryStatus|sendDataToDevice|sendDataToBaseServer|transparentSend|getToken|getDeviceToken|refreshDevice)\b',
+              'bridge': r'\b(?:ReactMethod|JavascriptInterface|MethodChannel|PluginCall|CordovaPlugin|FlutterPlugin|invokeMethod|onMethodCall)\b',
+              'http': r'\b(?:Retrofit|OkHttpClient|HttpURLConnection|RequestQueue|GET|POST|baseUrl)\b',
+              'lan': r'\b(?:DatagramSocket|WifiNetworkSpecifier|bindProcessToNetwork|isLanOnline|startScanLanDevice|SocketFactory)\b',
+          }
+          pats={k:re.compile(v) for k,v in terms.items()}
+          sdk_prefixes=collections.Counter()
+          selected=[]
+          for p in root.rglob('*.java'):
+              rel=p.relative_to(root).as_posix()
+              if rel.startswith('com/midea/'):
+                  sdk_prefixes['/'.join(rel.split('/')[:4])]+=1
+              s=p.read_text(errors='replace')
+              flags={k:len(v.findall(s)) for k,v in pats.items()}
+              relevant=(flags['midea_native'] and (flags['bridge'] or flags['read'] or flags['lan'])) or (
+                  rel.startswith(('com/airwell/','com/airhome/')) and (flags['provider'] or flags['bridge'] or flags['http'] or flags['read']))
+              if not relevant:continue
+              identifiers=sorted(set(pats['read'].findall(s)))
+              native=sorted(set(pats['midea_native'].findall(s)))
+              bridges=sorted(set(pats['bridge'].findall(s)))
+              selected.append((rel,flags,identifiers,native,bridges))
+          print('MIDEA_PACKAGE_INVENTORY',dict(sdk_prefixes))
+          for rel,flags,reads,native,bridges in sorted(selected,key=lambda x:(-int(x[0].startswith(('com/airwell/','com/airhome/'))),-x[1]['bridge'],-x[1]['read'],-x[1]['midea_native'],x[0]))[:80]:
+              print('PROVIDER_CLASS',rel,'counts',flags,'read_names',reads,'sdk_names',native,'bridge_names',bridges)
+          print('PROVIDER_CANDIDATE_COUNT',len(selected))
+          # List only known public vendor DNS suffixes, not URLs with parameters,
+          # arbitrary hosts, account identifiers or source text.
+          host=re.compile(r'(?i)\b(?:[a-z0-9-]+\.)+(?:airwell\.com|airwell\.eu|airwell-res\.com|airhome\.fr|appsmb\.com|midea\.com(?:\.cn)?|midea\.cn)\b')
+          route=re.compile(r'(?i)(?:/?v1/)?(?:iot/secure/getToken|app2base/data/transmit(?:/new)?|appliance/transparent/send(?:/new)?|user/login(?:/new)?|user/domain/mapping|appliance/user/list/get)')
+          routes=collections.Counter()
+          hosts=collections.Counter()
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              for n in z.namelist():
+                  if not re.fullmatch(r'classes\d*\.dex',n):continue
+                  b=z.read(n)
+                  if not b.startswith(b'dex\n') or len(b)<112:continue
+                  count,off=struct.unpack_from('<II',b,56)
+                  if count>2_000_000 or off+4*count>len(b):continue
+                  for i in range(count):
+                      at=struct.unpack_from('<I',b,off+4*i)[0]
+                      for _ in range(5):
+                          if at>=len(b):break
+                          c=b[at];at+=1
+                          if c<128:break
+                      end=b.find(b'\0',at,min(at+1024,len(b)))
+                      if end<0:continue
+                      s=b[at:end].decode('utf-8','ignore')
+                      hosts.update(m.group().lower() for m in host.finditer(s))
+                      routes.update(m.group() for m in route.finditer(s))
+          print('VENDOR_HOSTS',dict(sorted(hosts.items())))
+          print('KNOWN_ROUTE_REFERENCES',dict(sorted(routes.items())))
+          print('AIRHOME_READ_ROUTING_COMPLETE')
+          PY
