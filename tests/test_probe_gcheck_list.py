@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
@@ -77,3 +78,27 @@ class ProbeGroupListTests(unittest.IsolatedAsyncioTestCase):
             "returnData": _encrypt_text('{"groupList":[]}', KEY, IV)
         }
         self.assertEqual(await probe.query_once(client, "123"), ())
+
+class HttpTraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_fixed_endpoint_trace_and_no_body_leak(self):
+        trace = probe.GroupRequestTrace()
+        other = SimpleNamespace()
+        await trace.start(None, other, SimpleNamespace(
+            url=SimpleNamespace(path="/v1/user/login/new")))
+        await trace.callback("request_headers_sent")(None, other, None)
+        self.assertEqual(trace.events, [])
+        ctx = SimpleNamespace()
+        await trace.start(None, ctx, SimpleNamespace(
+            url=SimpleNamespace(path=probe.ENDPOINT)))
+        await trace.callback("request_headers_sent")(None, ctx, None)
+        for _ in range(2):
+            await trace.callback("request_body_chunk_sent")(
+                None, ctx, SimpleNamespace(chunk=b"synthetic-private-data"))
+        await trace.callback("response_headers_received")(
+            None, ctx, SimpleNamespace(response=SimpleNamespace(status=200)))
+        self.assertEqual([x["event"] for x in trace.events], [
+            "request_started", "request_headers_sent",
+            "request_body_chunk_sent", "response_headers_received",
+        ])
+        self.assertEqual(trace.events[-1]["http_status"], 200)
+        self.assertNotIn("synthetic-private-data", json.dumps(trace.events))
