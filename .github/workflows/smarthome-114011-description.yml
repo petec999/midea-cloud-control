@@ -1,0 +1,53 @@
+name: SmartHome exact 114011 error description
+on:
+  push:
+    paths:
+      - '.github/workflows/smarthome-114011-description.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/smarthome.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/smarthome.xapk' | sha256sum -c
+      - name: Read only the matching error configuration entry
+        run: |
+          python - <<'PY'
+          import json,re,zipfile,io
+          with zipfile.ZipFile('/tmp/smarthome.xapk') as package:
+              apk=package.read('com.midea.ai.overseas.apk')
+          with zipfile.ZipFile(io.BytesIO(apk)) as app:
+              obj=json.loads(app.read('assets/error_conf_list.json'))
+          target='114011'
+          forbidden=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          def safe(value, depth=0):
+              if depth>4:return '<nested>'
+              if isinstance(value,dict):
+                  return {str(k)[:100]:safe(v,depth+1) for k,v in list(value.items())[:25] if not forbidden.search(str(k))}
+              if isinstance(value,list):return [safe(v,depth+1) for v in value[:10]]
+              if isinstance(value,str):
+                  return re.sub(r'[A-Fa-f0-9]{32,}|https?://\S+|\S+@\S+', '<redacted>', value)[:350]
+              return value if isinstance(value,(int,float,bool)) or value is None else '<unsupported>'
+          matches=[]
+          def walk(value,path=()):
+              if isinstance(value,dict):
+                  for k,v in value.items():
+                      if str(k)==target:
+                          matches.append((path+(str(k),),safe(v)))
+                  if any(not isinstance(v,(dict,list,bool)) and str(v)==target for v in value.values()):
+                      matches.append((path,safe(value)))
+                  for k,v in value.items():
+                      if str(k)!=target:walk(v,path+(str(k),))
+              elif isinstance(value,list):
+                  for i,v in enumerate(value):walk(v,path+(str(i),))
+          walk(obj)
+          print('EXACT ERROR ENTRY COUNT',len(matches))
+          for path,entry in matches[:5]:
+              print('ERROR 114011',json.dumps({'path':path,'entry':entry},ensure_ascii=False))
+          if not matches:raise SystemExit('Exact record not recovered')
+          PY
