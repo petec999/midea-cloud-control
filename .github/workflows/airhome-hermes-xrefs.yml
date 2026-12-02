@@ -1,0 +1,127 @@
+name: AirHome Hermes telemetry cross-reference audit
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-hermes-xrefs.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Prepare pinned open source Hermes parser
+        run: |
+          set -eu
+          git init -q /tmp/hermes-dec
+          git -C /tmp/hermes-dec fetch -q --depth=1 https://github.com/P1sec/hermes-dec.git 2e796663e1fedb93dca51060797ebf3327b3fedb
+          git -C /tmp/hermes-dec checkout -q --detach FETCH_HEAD
+          test "$(git -C /tmp/hermes-dec rev-parse HEAD)" = 2e796663e1fedb93dca51060797ebf3327b3fedb
+      - name: Trace public telemetry names to actual function operands
+        run: |
+          PYTHONPATH=/tmp/hermes-dec/src python - <<'PY'
+          import collections,contextlib,io,json,re,struct,zipfile
+          from hermes_dec.parsers.hbc_file_parser import HBCReader
+          from hermes_dec.parsers.hbc_bytecode_parser import parse_hbc_bytecode
+          from hermes_dec.parsers.hbc_opcodes.def_classes import OperandMeaning
+
+          # Fixed field and family labels only. No raw application strings,
+          # bytecode listings, secrets, URLs, credentials or code are published.
+          terms = {
+              'defrost': r'defrost(?:ing|Status|Mode)?|dégivrage',
+              'datapoints': r'data_?points?',
+              'properties': r'properties|attributes',
+              'subscribe': r'subscribe|addListener|removeListener',
+              'native_bridge': r'NativeModules|MideaModule|GreeModule|AirwellModule',
+              'model_hdh': r'HDH|HDHC|AW-HDH012-N91|00000Q18',
+              'midea': r'Midea|MSmart',
+              'gree': r'Gree',
+              'ac_family': r'airConditioner|air_conditioner|climatiseur|climatisation',
+              'hydronic_family': r'heatPump|heat_pump|hydronic|waterHeater|dhw|ballon|waterTemperature|tankTemperature|floorHeating|piscine',
+              'compressor': r'compressor(?:Frequency|Current|Power|Voltage)?|compresseur',
+              'energy': r'energy(?:Consumption|Usage|History)?|powerConsumption|consumption|consommation',
+              'temperature': r'indoorTemperature|outdoorTemperature|targetTemperature|coilTemperature|temperature',
+              'device_read': r'getDevice(?:s|List|Info|Status|Data|State)?|getStatus|getData|getProperties|refreshDevice',
+          }
+          patterns={k:re.compile(r'(?<![\w$])(?:'+v+r')(?![\w$])',re.I) for k,v in terms.items()}
+          targets={'defrost','datapoints','native_bridge','device_read'}
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              bundles=[i for i in z.infolist() if i.filename.endswith('.bundle') and i.file_size<=40*1024**2]
+              if len(bundles)!=1:raise SystemExit('Unexpected bundle inventory')
+              raw=z.read(bundles[0])
+          if len(raw)<12 or raw[:8]!=bytes.fromhex('c61fbc03c103191f'):
+              raise SystemExit('Not recognized Hermes bytecode')
+          ver=struct.unpack_from('<I',raw,8)[0]
+          print('HERMES_VERSION',ver)
+          if not 72<=ver<=99:raise SystemExit('Unsupported Hermes version; do not guess opcode table')
+          # Avoid emitting parser diagnostic text, which might contain application strings.
+          with open('/dev/null','w') as sink:
+              with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                  reader=HBCReader()
+                  reader.read_whole_file(io.BytesIO(raw))
+          mapping={}
+          for i,s in enumerate(reader.strings):
+              if not isinstance(s,str):continue
+              flags={k for k,p in patterns.items() if p.search(s)}
+              if flags:mapping[i]=flags
+          counts=collections.Counter()
+          for flags in mapping.values():counts.update(flags)
+          print('MATCHED_STRING_CATEGORY_COUNTS',dict(sorted(counts.items())))
+          print('FUNCTION_COUNT',len(reader.function_headers))
+          summaries={}
+          edges=collections.defaultdict(set)
+          parents=collections.defaultdict(set)
+          errors=collections.Counter()
+          for i,header in enumerate(reader.function_headers):
+              refs=collections.Counter()
+              opcodes=collections.defaultdict(collections.Counter)
+              try:
+                  for ins in parse_hbc_bytecode(header,reader):
+                      for n,operand in enumerate(ins.inst.operands,1):
+                          meaning=operand.operand_meaning
+                          if meaning==OperandMeaning.string_id:
+                              sid=getattr(ins,'arg'+str(n))
+                              for tag in mapping.get(sid,()):
+                                  refs[tag]+=1
+                                  opcodes[tag][ins.inst.name]+=1
+                          elif meaning==OperandMeaning.function_id:
+                              fid=getattr(ins,'arg'+str(n))
+                              if 0<=fid<len(reader.function_headers):
+                                  edges[i].add(fid);parents[fid].add(i)
+              except Exception as exc:
+                  errors[type(exc).__name__]+=1
+                  continue
+              if refs:
+                  summaries[i]=(refs,opcodes)
+          print('DECODE_ERROR_COUNTS',dict(errors))
+          print('MATCHED_FUNCTION_CATEGORY_COUNTS',dict(collections.Counter(k for refs,_ in summaries.values() for k in refs)))
+          # Function references are structural references, not proof of execution
+          # or that the selected appliance uses the associated handler.
+          for i,(refs,ops) in summaries.items():
+              if not targets.intersection(refs):continue
+              if 'defrost' not in refs and 'datapoints' not in refs and 'native_bridge' not in refs:
+                  continue
+              neighbors=edges[i]|parents[i]
+              nearby=collections.Counter()
+              for fid in neighbors:
+                  if fid in summaries:nearby.update(summaries[fid][0])
+              print('FUNCTION_REFERENCE',json.dumps({
+                  'id':i,'bytes':reader.function_headers[i].bytecodeSizeInBytes,
+                  'categories':dict(refs),
+                  'target_opcodes':{tag:dict(ops[tag]) for tag in sorted(targets.intersection(refs))},
+                  'one_hop_function_reference_categories':dict(nearby),
+                  'referenced_functions':len(edges[i]),'referencing_functions':len(parents[i]),
+              },sort_keys=True))
+          print('LIMITATION','Only direct string operands and function references; serialized object buffers and indirect calls are not covered. No live telemetry.')
+          print('AIRHOME_HERMES_XREF_AUDIT_COMPLETE')
+          PY
