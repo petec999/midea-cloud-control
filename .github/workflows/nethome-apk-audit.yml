@@ -289,3 +289,62 @@ jobs:
           print('CheckHelper request sites:',found)
           if not found: raise SystemExit('No CheckHelper request sites extracted')
           PY
+      - name: Classify gcheck transport and runtime model
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          symbol=r'[A-Za-z_$][A-Za-z0-9_$]*'
+          qualified=symbol+r'(?:\.'+symbol+r')*'
+          mask=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):
+              return mask.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def unique(a):
+              return list(dict.fromkeys(a))
+          src={p:p.read_text(errors='replace') for p in root.rglob('*.java') if 'midea' in p.parts}
+          # Resolve exact constant-to-path mapping without dumping source.
+          expected={'URL_QUERY_GROUP_LIST','URL_QUERY_SINGLE_GROUP'}
+          routes={}
+          field_names={'runtimeItem','checkResult','groupList','groupId','normalCount','faultCount'}
+          model_types=set()
+          field_re=re.compile(r'(?m)^\s*(?:private|protected|public)\s+(?:final\s+)?('+qualified+r'(?:\s*<[\w.$,? <>\[\]]+>)?(?:\[\])?)\s+('+symbol+r')\s*(?:;|=)')
+          for p,s in src.items():
+              if p.name=='CheckHelper.java':
+                  for k,v in re.findall(r'\b(URL_QUERY_GROUP_LIST|URL_QUERY_SINGLE_GROUP)\s*=\s*"(/orac-check/gcheck/[A-Za-z0-9_/-]+)"',s):
+                      routes[k]=v
+                      print('GCHECK CONSTANT',k,v)
+              if p.name in ('GroupResponse.java','GroupListResponse.java'):
+                  for typ,name in field_re.findall(clean(s)):
+                      if name in field_names:
+                          print('MODEL FIELD',p.stem,name,'type',typ)
+                          if name=='runtimeItem':
+                              model_types.update(re.findall(symbol,typ))
+          print('Resolved constants:',len(routes),'of',len(expected))
+          # Find type declarations and consumers; print identifiers, not expressions.
+          basic={'String','List','ArrayList','Map','HashMap','Object','Integer','Boolean','JsonObject','JsonElement','JSONObject','JSONArray','int','long'}
+          for p,s in src.items():
+              if p.stem in model_types-basic:
+                  print('RUNTIME MODEL',p.relative_to(root))
+                  print(' model member names:',', '.join(unique(name for _,name in field_re.findall(clean(s)) if not re.search(r'password|secret|token|key|auth|credential|cookie|signature',name,re.I))[:40]))
+              code=clean(s)
+              consumers=unique(re.findall(r'\b(?:getRuntimeItem|getCheckResult|setRuntimeItem|setCheckResult)\s*\(',code))
+              if consumers:
+                  print('MODEL USE',p.relative_to(root),', '.join(x.split('(')[0].strip() for x in consumers))
+          # SDK method and qualifier inventory on the small request-wrapper class only.
+          # Include obfuscated method names, but never arguments, literals or source bodies.
+          for p,s in src.items():
+              if p.name not in ('RequestUtils.java','TransportManager.java'):
+                  continue
+              print('TRANSPORT WRAPPER',p.relative_to(root))
+              code=clean(s)
+              imports=unique(re.findall(r'(?m)^import\s+('+qualified+r');',code))
+              print(' transport-related imports:',', '.join(x for x in imports if re.search(r'sdk|smart|transport|request|cloud|network',x,re.I))[:1600])
+              calls=unique(re.findall(r'\b('+qualified+r'(?:\s*\.\s*'+symbol+r')+)\s*\(',code))
+              print(' qualified calls:',', '.join(re.sub(r'\s+','',x) for x in calls[:100]))
+          # Verify only presence of literal history and active check route names; no calls.
+          for p,s in src.items():
+              if p.name=='ICheckApiManger.java':
+                  print('ICHECK ROUTES',', '.join(sorted(set(re.findall(r'/orac-check/icheck/(?:history/(?:list|detail)|check/hand(?:/cancel)?)',s)))))
+          if not any(p.name=='CheckHelper.java' for p in src):
+              raise SystemExit('Missing CheckHelper')
+          PY
