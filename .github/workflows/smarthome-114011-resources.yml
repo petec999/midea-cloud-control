@@ -1,0 +1,90 @@
+name: SmartHome 114011 resource resolution
+on:
+  push:
+    paths:
+      - '.github/workflows/smarthome-114011-resources.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/smarthome.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/smarthome.xapk' | sha256sum -c
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/smarthome.xapk com.midea.ai.overseas.apk > /tmp/smarthome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx -j 4 -d /tmp/smarthome-src /tmp/smarthome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/smarthome-src/sources
+      - name: Resolve numbered configuration strings and the asset consumer
+        run: |
+          python - <<'PY'
+          import pathlib,re,json,xml.etree.ElementTree as ET
+          root=pathlib.Path('/tmp/smarthome-src')
+          src=root/'sources'
+          res=root/'resources'
+          terms=re.compile(r'(?i)netconfig|net_config|network_config|(?:pair|bind|connect|wifi|wlan|config|error|fail|reason|solution|trouble|desc|tip|prompt)')
+          idx=re.compile(r'(?<!\d)0?(?:7|12|14)(?!\d)')
+          sensitive=re.compile(r'(?i)(?:secret|credential|cookie|signature|token|key|auth|email|phone)')
+          simple=re.compile(r'^[A-Za-z_$][\w.$]{1,110}$')
+          def clean(v):
+              return re.sub(r'[a-fA-F0-9]{32,}|https?://\S+|\S+@\S+','<redacted>',v)[:280]
+          consumers=[]
+          for p in src.rglob('*.java'):
+              s=p.read_text(errors='replace')
+              if 'error_conf_list.json' not in s:continue
+              consumers.append(p)
+              print('ASSET CONSUMER',p.relative_to(src))
+              ids=sorted(set(re.findall(r'\bR\.string\.([A-Za-z_$][\w$]*)',s)))
+              print('CONSUMER STRING IDS',json.dumps(ids[:220]))
+              literals=sorted({x for x in re.findall(r'"([^"\n]{1,110})"',s) if simple.fullmatch(x) and terms.search(x) and not sensitive.search(x)})
+              print('CONSUMER RESOURCE NAME LITERALS',json.dumps(literals[:200]))
+              for m in re.finditer(r'\b(?:getIdentifier|getString|getStringArray|getText|getTextArray|optString|getJSONArray|optJSONArray)\s*\(',s):
+                  snippet=s[m.start():m.start()+160]
+                  names=sorted({x for x in re.findall(r'"([^"\n]{1,100})"',snippet) if simple.fullmatch(x) and not sensitive.search(x)})
+                  if names:print('RESOURCE LOOKUP LITERALS',json.dumps(names))
+          print('ASSET CONSUMER COUNT',len(consumers))
+          seen=set()
+          matches=0
+          names=set()
+          for p in sorted(res.rglob('*.xml')):
+              if not p.parent.name.startswith('values'):continue
+              if not (p.parent.name=='values' or p.parent.name.startswith(('values-en','values-pl'))):continue
+              try:tree=ET.parse(p)
+              except (OSError,ET.ParseError):continue
+              for node in tree.getroot():
+                  name=node.attrib.get('name','')
+                  if not name or not terms.search(name) or sensitive.search(name):continue
+                  names.add(name)
+                  numbered=bool(idx.search(name))
+                  if node.tag in ('string-array','array','integer-array') and re.search(r'(?i)error|reason|fail|desc|solution|trouble|netconfig',name):
+                      items=list(node.findall('item'))
+                      if 14<=len(items)<=300:
+                          for i in (6,7,11,12,13,14):
+                              if i>=len(items):continue
+                              value=clean(''.join(items[i].itertext()))
+                              entry=(name,i,value)
+                              if entry not in seen and matches<150:
+                                  seen.add(entry);matches+=1
+                                  print('NUMBERED ARRAY',p.parent.name,name,i,json.dumps(value,ensure_ascii=False))
+                  elif numbered and node.tag in ('string','item'):
+                      value=clean(''.join(node.itertext()))
+                      if value:
+                          entry=(name,value)
+                          if entry not in seen and matches<150:
+                              seen.add(entry);matches+=1
+                              print('NUMBERED STRING',p.parent.name,name,json.dumps(value,ensure_ascii=False))
+          print('NUMBERED MATCH COUNT',matches)
+          selected=[n for n in sorted(names) if re.search(r'(?i)netconfig|net_config|network_config',n) and re.search(r'(?i)error|fail|reason|solution|desc|tip|prompt',n)]
+          print('RELEVANT RESOURCE NAMES',json.dumps(selected[:350]))
+          print('RESOURCE RESOLUTION COMPLETE')
+          PY
