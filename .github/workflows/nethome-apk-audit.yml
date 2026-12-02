@@ -1,0 +1,36 @@
+name: NetHome offline APK audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-apk-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Static inventory
+        run: |
+          python - <<'PY'
+          import zipfile, io, re
+          with zipfile.ZipFile('/tmp/nethome.xapk') as z:
+              with zipfile.ZipFile(io.BytesIO(z.read('com.midea.aircondition.apk'))) as apk:
+                  for f in apk.infolist():
+                      if f.file_size > 100_000_000: continue
+                      if not (f.filename.endswith(('.dex','.js','.json','.html','.lua'))): continue
+                      data=apk.read(f)
+                      matches=set(re.findall(rb'/[A-Za-z0-9_/-]*(?:icheck|checkMore|checkSummary|checkDetail|compressorFrequency|history/detail)[A-Za-z0-9_/-]*',data,re.I))
+                      if matches:
+                          print(f.filename, [m.decode('ascii') for m in sorted(matches) if len(m)<200][:80])
+          PY
