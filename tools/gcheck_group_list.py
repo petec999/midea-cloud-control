@@ -1,8 +1,10 @@
 """Offline-only model for the NetHome Plus gcheck group-list request.
 
-Evidence: APK audit runs 46813272617 and 46821031941.
+Evidence: APK audit runs 46813272617, 46821031941, 46821792284,
+and 46822181448.
 The inner applianceId JSON and BasePath.serviceUrl are established.
-The outer transport, proType value, /new route selection and session compatibility
+The SDK argument trace supports a proType/BasePath and encrypted data mapping.
+The final HTTP envelope, session compatibility and runtime route selection
 are not yet verified. This module cannot send a cloud request or start a check.
 """
 from __future__ import annotations
@@ -49,6 +51,23 @@ def candidate_cbc_data(appliance_id: str, *, key: bytes, iv: bytes) -> str:
     if type(iv) is not bytes or len(iv) != 16:
         raise ValueError("Invalid AES IV length")
     return _encrypt_text(group_list_parts(appliance_id).request_json, key, iv)
+
+
+
+def candidate_app2base_fields(appliance_id: str, *, key: bytes, iv: bytes) -> dict[str, str]:
+    """Build only the two SDK-derived fields, for offline synthetic tests.
+
+    RequestUtils serializes BasePath into the second of the three SDK
+    arguments, and the request body into the third. The d0 builder maps
+    those arguments to proType and encrypted data respectively.
+    The existing CBC helper is still a candidate, not an authenticated
+    transport. Do not send this partial envelope to the cloud.
+    """
+    parts = group_list_parts(appliance_id)
+    return {
+        "proType": parts.service_json,
+        "data": candidate_cbc_data(appliance_id, key=key, iv=iv),
+    }
 
 
 def parse_group_list(model: dict) -> tuple[int, ...]:
