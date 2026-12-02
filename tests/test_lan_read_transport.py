@@ -330,6 +330,27 @@ class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found.safe_summary()["protocol_subtype"], 0)
                 self.assertIs(found.safe_summary()["model_metadata_conflict"], False)
 
+    async def test_v3_trailer_classified_without_disclosing_id(self):
+        frame = discovery_frame(version=3)
+        cases = (
+            (bytes(16), "all_zero"),
+            (bytes.fromhex(cloud._lan_udpid(IDENTIFIER, "little")), "derived_little"),
+            (bytes.fromhex(cloud._lan_udpid(IDENTIFIER, "big")), "derived_big"),
+            (b"\x91" * 16, "different"),
+        )
+        for suffix, relation in cases:
+            with self.subTest(relation=relation):
+                found = await self.fake_discover([(frame[:-16] + suffix, HOST)])
+                self.assertEqual(found.safe_summary()["v3_trailer_relation"], relation)
+                self.assertNotIn(suffix.hex(), json.dumps(found.safe_summary()))
+        found = await self.fake_discover([
+            (frame, HOST),
+            (frame[:-16] + b"\x91" * 16, HOST),
+        ])
+        self.assertEqual(found.safe_summary()["v3_trailer_relation"], "mixed_observations")
+        found = await self.fake_discover([(discovery_frame(version=2), HOST)])
+        self.assertNotIn("v3_trailer_relation", found.safe_summary())
+
     async def test_discovery_failure_categories_and_cancellation_cleanup(self):
         other = "192.168.3.9"
         examples = [([], "discovery_timeout"),
