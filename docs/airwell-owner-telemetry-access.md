@@ -15,7 +15,7 @@ Sources:
 - [NetHome Plus privacy agreement, 15 November 2023, sections 1.3 and 14](https://midea-air-us-east1.oss-us-east-1.aliyuncs.com/GDPR_License/OBM/english/OBM_Privacy_Agreement_en_v5.html): confirms appliance operation/status data and service logs are collected; DPO contact MideaDPO@midea.com. The term frequency of usage here is NOT compressor operating frequency.
 - [Airwell AirHome official app listing](https://play.google.com/store/apps/details?id=com.airwell.airhome): support contact contact@airwell.com, developer support@airwell.com.
 
-Midea Europe's notice may not itself govern an Airwell-branded product. Request that Airwell and/or the NetHome Plus service identify the relevant data holder and the supported method for this actual device. Neither public notice establishes that Fr/FT are retained or that a real-time endpoint is currently accessible. No request has been sent.
+Midea Europe's notice may not itself govern an Airwell-branded product. Request that Airwell and/or the NetHome Plus service identify the relevant data holder and the supported method for this actual device. Neither public notice establishes that Fr/FT are retained or that a real-time endpoint is currently accessible. The subsequent authorized dispatch is recorded below.
 
 ## Ready-to-send technical request (no personal identifiers in repository)
 
@@ -41,3 +41,17 @@ Kind regards
 ## Acceptance criteria
 
 A supported interface or private export must return real measurements for this exact device before new HA entities are called measured compressor frequency, defrost, or coil temperatures. An official statement of nonavailability also resolves the cloud hypothesis. No changes to HA, pairing, credentials, or hardware are made by this research.
+
+## Request dispatch (2026-12-02)
+
+With the owner's express approval, the request above was sent to Airwell's published technical-support address and Midea Europe's published Data Act contact, with a copy to Midea's data protection office. Dispatch was confirmed by the mailbox provider. No serial number, unique MAC, account credentials, raw device packets, home address, or private correspondence identifiers were published or included in the technical request. A delivery/technical response is not yet established; the manufacturers may require private proof of ownership.
+
+## Additional service ecosystem checks
+
+- The older [Midea Air Butler application listing](https://app-1124352428.appstor.io/) advertises appliance self-diagnosis. The [manufacturer's domestic AC manual](https://assets.midea.com/ImageStore/112981/instructions/906389f44940d2e3cbb476304e547a08.pdf#page=8) says Air Butler can use the domestic Meiju account. No evidence of compatibility with this European NetHome/AirHome Q18 or a currently supported engineering data interface was found. Do not attempt another account or pairing solely on this basis.
+- Russian Daichi remote monitoring is another hardware-backed solution. The [Daichi 2026 catalog](https://daichi.ru/upload/iblock/3d0/89yjsqkizhfwjx889xrt0xfuj64xe3bq/K1_%D0%91%D1%8B%D1%82%D0%BE%D0%B2%D1%8B%D0%B5%20%D0%BA%D0%BE%D0%BD%D0%B4%D0%B8%D1%86%D0%B8%D0%BE%D0%BD%D0%B5%D1%80%D1%8B_2026_DK26-02.01.04_190326_small.pdf#page=180) specifies separate CTRL-AC-S-31/32 UART controllers and optional physical sensors. This does not meet the stock-radio requirement.
+- The [Midea ICS/MISA technical support catalog](https://www.midea.com/content/dam/midea-aem/id/PD-Midea-Atom-Catalogue-2024-12-25-V7-1.pdf#page=6) describes technical documentation, parts, fault lookup and inquiries, not a confirmed live HDH telemetry interface.
+- The PDF text was indexed; attempts to render the relevant pages using the web screenshot tool failed. These findings are documentation comparisons, not live service tests.
+- The ongoing [NetHome authorization report](https://github.com/home-assistant/core/issues/180429) still includes recent successful migration reports for other users, not a working alternative for this unit without re-pairing.
+
+No firmware, integration configuration or device changes were made. There is still no measured Fr/FT from the installed stock radio.
