@@ -218,3 +218,74 @@ jobs:
                       indices=unique(re.findall(r'\[\s*(0[xX][0-9a-fA-F]{1,2}|[0-9]{1,2})\s*\]',code))
                       if indices: print('  byte indices:',', '.join(indices[:40]))
           PY
+      - name: Resolve diagnostic route arguments
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          target={'CheckHelper.java','RequestUtils.java','TransportManager.java','GroupResponse.java','GroupListResponse.java'}
+          # Collect only diagnostic API path literals (including relative paths).
+          route=re.compile(r'(?i)^/?(?:[a-z][a-z0-9_-]*/){1,9}[a-z][a-z0-9_-]*$')
+          diagnostic=re.compile(r'check|group|diagnos|app2base|proxy|transport|appliance',re.I)
+          literal=re.compile(r'"((?:\\.|[^"\\])*)"')
+          identifier=re.compile(r'^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$')
+          secret=re.compile(r'password|secret|token|key|auth|credential|cookie|signature',re.I)
+          def safe_arg(arg):
+              arg=arg.strip()
+              if arg.startswith('"') and arg.endswith('"'):
+                  v=arg[1:-1]
+                  if route.fullmatch(v) and diagnostic.search(v) and not secret.search(v):
+                      return 'route:'+v
+                  return '<string>'
+              if identifier.fullmatch(arg) and not secret.search(arg):
+                  return 'symbol:'+arg
+              if arg in ('true','false','null'):
+                  return arg
+              if re.fullmatch(r'[0-9]{1,3}',arg):
+                  return 'small-int:'+arg
+              call=re.match(r'([\w.$]+)\s*\(',arg)
+              if call and not secret.search(call.group(1)):
+                  return 'call:'+call.group(1)
+              return '<expression>'
+          def args_at(s,start):
+              # Split top-level arguments without outputting expression contents.
+              args=[]; depth=0; pos=start; quote=None; esc=False
+              for i in range(start,len(s)):
+                  ch=s[i]
+                  if quote:
+                      if esc: esc=False
+                      elif ch=='\\': esc=True
+                      elif ch==quote: quote=None
+                      continue
+                  if ch in ('"',"'"): quote=ch
+                  elif ch in '([{': depth+=1
+                  elif ch==')' and depth==0:
+                      args.append(s[pos:i]);return args
+                  elif ch in ')]}': depth-=1
+                  elif ch==',' and depth==0:
+                      args.append(s[pos:i]);pos=i+1
+              return []
+          found=0
+          for p in sorted(root.rglob('*.java')):
+              if p.name not in target or 'midea' not in p.parts: continue
+              s=p.read_text(errors='replace')
+              print('ROUTE TRACE',p.relative_to(root))
+              for v in sorted(set(literal.findall(s))):
+                  if route.fullmatch(v) and diagnostic.search(v) and not secret.search(v):
+                      print(' diagnostic path:',v)
+              if p.name=='CheckHelper.java':
+                  for m in re.finditer(r'\bRequestUtils\s*\.\s*request\s*\(',s):
+                      args=args_at(s,m.end())
+                      print(' request arguments:',', '.join(safe_arg(a) for a in args))
+                      found+=1
+              if p.name in ('RequestUtils.java','TransportManager.java'):
+                  for m in re.finditer(r'\b(?:sendDataToBaseServer|executeRequest|request|sendDataToCloud|sendRequest)\s*\(',s):
+                      args=args_at(s,m.end())
+                      safe=[safe_arg(a) for a in args]
+                      print(' transport call:',m.group().split('(')[0].strip(),', '.join(safe[:12]))
+              if p.name=='GroupResponse.java':
+                  fields=re.findall(r'(?m)^\s*(?:private|protected|public)\s+(?:final\s+)?[\w.$<>, ?\[\]]+\s+([A-Za-z_$][\w$]*)\s*;',s)
+                  print(' model fields:',', '.join(k for k in sorted(set(fields)) if not secret.search(k)))
+          print('CheckHelper request sites:',found)
+          if not found: raise SystemExit('No CheckHelper request sites extracted')
+          PY
