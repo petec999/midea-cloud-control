@@ -1,0 +1,77 @@
+name: NetHome application LAN route audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-local-route.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Trace application LAN routing and availability
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          local=re.compile(r'(?i)^(?:is|has|can|check|support|enable|disable|set|get|find|send|query|refresh|connect|disconnect|start|stop|switch|update|on|use|try|request)[\w$]*(?:Lan|Local|Nearby|Direct)[\w$]*$')
+          control=re.compile(r'(?i)^(?:sendDataTo(?:Device|Appliance|BaseServer)|sendTransparentData|transparentSend|sendCommand|getDeviceState|getApplianceState|getDeviceStatus|getApplianceStatus|sendData|sendMessage)$')
+          ident=r'[A-Za-z_$][\w$]*'
+          qual=ident+r'(?:\.'+ident+r')*'
+          mask=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return mask.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?('+ident+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          calls=re.compile(r'\b('+qual+r')\s*\(')
+          def methods(raw):
+              code=clean(raw)
+              for m in decl.finditer(code):
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if not depth:yield m.group(1),code[start:end]
+          # Only method/class names and structural call counts. No source bodies,
+          # credentials, cache contents, runtime logs, secret literals or account data.
+          sdk=root/'com/midea/iot'
+          app=[root/'com/midea/air',root/'com/midea/ac/oversea']
+          paths=list(sdk.rglob('*.java'))
+          for directory in app:paths+=list(directory.rglob('*.java'))
+          found=0
+          for p in paths:
+              raw=p.read_text(errors='replace')
+              if not re.search(r'(?i)lan|local|sendDataToDevice|transparentSend',raw):continue
+              for name,body in methods(raw):
+                  invoked=list(dict.fromkeys(m.group(1) for m in calls.finditer(body)))
+                  lc=[c for c in invoked if local.fullmatch(c.split('.')[-1])]
+                  cc=[c for c in invoked if control.fullmatch(c.split('.')[-1])]
+                  is_sdk=p.is_relative_to(sdk)
+                  relevant=bool(lc and (cc or not is_sdk)) or bool(is_sdk and local.fullmatch(name) and (cc or lc))
+                  if relevant:
+                      found+=1
+                      print('LOCAL PATH',str(p.relative_to(root)),name,'local_calls',','.join(lc[:16]),'control_calls',','.join(cc[:10]))
+          print('LOCAL PATH MATCH COUNT',found)
+          print('APP LAN ROUTE AUDIT COMPLETE')
+          PY
