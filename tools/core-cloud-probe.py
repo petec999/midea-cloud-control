@@ -235,6 +235,23 @@ def safe_discovery_summary(discovered):
                 value = data.get(key)
                 if type(value) is int and 0 <= value <= 255:
                     result[key] = value
+            label = data.get("advertised_protocol_version")
+            if (type(label) is str and len(label) == 12 and label.isascii()
+                    and label.isdecimal() and label != "000000000000"):
+                result["advertised_protocol_version"] = label
+    connection_conflict = data.get("connection_metadata_conflict")
+    if type(connection_conflict) is bool:
+        result["connection_metadata_conflict"] = connection_conflict
+        if not connection_conflict:
+            server = data.get("advertised_server_connected")
+            if type(server) is bool:
+                result["advertised_server_connected"] = server
+            maximum = data.get("advertised_max_tcp_count")
+            active = data.get("advertised_current_tcp_count")
+            if (type(maximum) is int and type(active) is int
+                    and 1 <= maximum <= 255 and 0 <= active <= maximum):
+                result["advertised_max_tcp_count"] = maximum
+                result["advertised_current_tcp_count"] = active
     copy_discovery_channels(data, result)
     return result
 

@@ -102,6 +102,11 @@ class DiscoveredAppliance:
     transport_metadata_conflict: bool = False
     fixed_receive_ports_open: tuple[int, ...] | None = None
     matching_receive_channels: tuple[str, ...] | None = None
+    advertised_protocol_version: str | None = None
+    advertised_server_connected: bool | None = None
+    advertised_max_tcp_count: int | None = None
+    advertised_current_tcp_count: int | None = None
+    connection_metadata_conflict: bool = False
 
     def __repr__(self):
         return "DiscoveredAppliance(<redacted>)"
@@ -127,6 +132,17 @@ class DiscoveredAppliance:
                     result["udp_discovery_version"] = self.udp_discovery_version
                 if self.appliance_protocol_code is not None:
                     result["appliance_protocol_code"] = self.appliance_protocol_code
+        if not self.transport_metadata_conflict and self.advertised_protocol_version is not None:
+            result["advertised_protocol_version"] = self.advertised_protocol_version
+        connection_fields = ("advertised_server_connected", "advertised_max_tcp_count",
+                             "advertised_current_tcp_count")
+        if self.connection_metadata_conflict or any(getattr(self, k) is not None for k in connection_fields):
+            result["connection_metadata_conflict"] = self.connection_metadata_conflict
+            if not self.connection_metadata_conflict:
+                for key in connection_fields:
+                    value = getattr(self, key)
+                    if value is not None:
+                        result[key] = value
         if self.fixed_receive_ports_open is not None:
             result["fixed_receive_ports_open"] = list(self.fixed_receive_ports_open)
         if self.matching_receive_channels is not None:
@@ -203,15 +219,28 @@ def _parse_discovery(data, sender_ip, expected_id, *, include_transport_metadata
         return result
     # wuwentao/midea-lan 534bfed8, discover.py _EXTENDED_FIELDS:
     # offsets relative to the end of the SSID, not the outer envelope version.
-    # Restrict the report to small nonunique protocol numbers. No random code,
-    # raw trailer, serial, MAC, firmware data or other tail bytes are retained.
+    # Report bounded protocol metadata and an optional connection-count snapshot.
+    # No random code, raw trailer, serial, MAC or arbitrary tail bytes are retained.
     tail = 41 + name_length
     udp_version = (int.from_bytes(payload[tail + 4:tail + 8], "little")
                    if len(payload) >= tail + 8 else None)
     if udp_version is not None and udp_version > 255:
         udp_version = None
     protocol_code = payload[tail + 8] if len(payload) >= tail + 9 else None
-    return result + (udp_version, protocol_code)
+    # The upstream vendor-scanner layout advertises a six-byte protocol version.
+    # Keep only a nonzero BCD version label, without interpreting its components.
+    label = payload[tail + 28:tail + 34].hex() if len(payload) >= tail + 34 else None
+    if label is not None and (not label.isdecimal() or label == "000000000000"):
+        label = None
+    server = None
+    if len(payload) >= tail + 35 and payload[tail + 34] in (0, 1):
+        server = payload[tail + 34] == 1
+    max_tcp = current_tcp = None
+    if len(payload) >= tail + 37:
+        maximum, active = payload[tail + 35:tail + 37]
+        if maximum > 0 and active <= maximum:
+            max_tcp, current_tcp = maximum, active
+    return result + (udp_version, protocol_code, label, server, max_tcp, current_tcp)
 
 
 def _trailer_relation(data, expected_id):
@@ -255,6 +284,11 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.appliance_protocol_code = None
         self.transport_metadata_conflict = False
         self.matching_receive_channels = set()
+        self.advertised_protocol_version = None
+        self.advertised_server_connected = None
+        self.advertised_max_tcp_count = None
+        self.advertised_current_tcp_count = None
+        self.connection_metadata_conflict = False
 
     def connection_made(self, transport):
         self.transport = transport
@@ -301,11 +335,27 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
                     setattr(self, name, value)
         if not self.transport_metadata_conflict:
             for name, value in zip(
-                    ("udp_discovery_version", "appliance_protocol_code"), result[6:8]):
+                    ("udp_discovery_version", "appliance_protocol_code",
+                     "advertised_protocol_version"), result[6:9]):
                 previous = getattr(self, name)
                 if value is not None and previous is not None and value != previous:
                     self.udp_discovery_version = self.appliance_protocol_code = None
+                    self.advertised_protocol_version = None
                     self.transport_metadata_conflict = True
+                    break
+                if value is not None:
+                    setattr(self, name, value)
+        if not self.connection_metadata_conflict:
+            fields = ("advertised_server_connected", "advertised_max_tcp_count",
+                      "advertised_current_tcp_count")
+            for name, value in zip(fields, result[9:12]):
+                previous = getattr(self, name)
+                if value is not None and previous is not None and value != previous:
+                    # Counts are a point-in-time advertisement, not evidence of
+                    # authenticated sessions. Conflicting snapshots are withheld.
+                    for field in fields:
+                        setattr(self, field, None)
+                    self.connection_metadata_conflict = True
                     break
                 if value is not None:
                     setattr(self, name, value)
@@ -407,7 +457,12 @@ async def discover_appliance(expected_appliance_id, timeout=3, *, listen_fixed_p
                                protocol.udp_discovery_version, protocol.appliance_protocol_code,
                                protocol.transport_metadata_conflict,
                                tuple(opened) if listen_fixed_ports else None,
-                               tuple(sorted(protocol.matching_receive_channels)) if listen_fixed_ports else None)
+                               tuple(sorted(protocol.matching_receive_channels)) if listen_fixed_ports else None,
+                               protocol.advertised_protocol_version,
+                               protocol.advertised_server_connected,
+                               protocol.advertised_max_tcp_count,
+                               protocol.advertised_current_tcp_count,
+                               protocol.connection_metadata_conflict)
 
 
 def _reply_expectation(frame):
