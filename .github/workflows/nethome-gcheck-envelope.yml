@@ -1,0 +1,120 @@
+name: NetHome gcheck envelope mapping
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-gcheck-envelope.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Resolve payload placement and transport selection
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          pkg=root/'com/midea/iot/sdk'
+          ident=r'[A-Za-z_$][\w$]*'
+          qual=ident+r'(?:\.'+ident+r')*'
+          blocked=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          strings=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return strings.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def safe(s):return not blocked.search(s)
+          def unique(a):return list(dict.fromkeys(a))
+          approved={'serviceUrl','proType','param','params','data','returnData','applianceId','appId','userId','lang','groupId','src','format','stamp','/orac-check/gcheck/gid/list','/orac-check/gcheck/check/singleGroup','app2base/data/transmit','app2base/data/transmit/new','/v1/','v1/','/','{','[',''}
+          def shape(s):
+              s=s.strip()
+              if not safe(s):return '<redacted>'
+              if re.fullmatch(qual,s):return 'symbol:'+s
+              if re.fullmatch(r'"[^"\n]*"',s):
+                  return 'literal:'+repr(s[1:-1]) if s[1:-1] in approved else '<literal>'
+              if re.fullmatch(r'(?:true|false|null|[0-9]{1,3})',s):return s
+              m=re.match(r'(?:new\s+)?('+qual+r')\s*\(',s)
+              if m:
+                  names=unique(re.findall(qual,clean(s)))
+                  return 'call:'+m.group(1)+' refs='+','.join(x for x in names[:12] if safe(x))
+              return '<expression>'
+          def args(s,start):
+              pos=start;depth=0;q=None;esc=False;out=[]
+              for i in range(start,len(s)):
+                  c=s[i]
+                  if q:
+                      if esc:esc=False
+                      elif c=='\\':esc=True
+                      elif c==q:q=None
+                  elif c in ('"',"'"):q=c
+                  elif c in '([{':depth+=1
+                  elif c==')' and depth==0:return out+[s[pos:i]]
+                  elif c in ')]}':depth-=1
+                  elif c==',' and depth==0:out.append(s[pos:i]);pos=i+1
+              return []
+          # Inspect only evidence-bearing assignments and method call shapes.
+          targets={'RequestUtils.java','BaseRequestUtils.java','SeverCons.java','d.java','d0.java','c0.java','c6.java','a.java'}
+          seen=set()
+          for p in sorted(root.rglob('*.java')):
+              if p.name not in targets or 'midea' not in p.parts:continue
+              if p.name in {'a.java','d.java','d0.java','c0.java','c6.java'} and p.parent!=pkg:continue
+              raw=p.read_text(errors='replace');code=clean(raw)
+              print('MAPPING CLASS',p.relative_to(root))
+              if p.name=='RequestUtils.java':
+                  for m in re.finditer(r'\b(jSONString|string)\s*=\s*([^;]{1,700});',raw):
+                      print(' assignment',m.group(1),'<-',shape(m.group(2)))
+              if p.name=='SeverCons.java':
+                  for m in re.finditer(r'\bSERVER_TYPE\s*=\s*([^;]{1,300});',raw):
+                      print(' SERVER_TYPE source',shape(m.group(1)))
+              if p.name=='d.java':
+                  for m in re.finditer(r'\bh\s*=\s*([^;]{1,500});',raw):
+                      val=m.group(1)
+                      if 'app2base/data/transmit' in val:
+                          print(' route selector',','.join(re.findall(qual,clean(val).split('?')[0])))
+                          print(' selected variants',','.join(re.findall(r'"(app2base/data/transmit(?:/new)?)"',val)))
+              if p.name=='a.java':
+                  for m in re.finditer(r'\b(?:Boolean\s+)?e\s*=\s*([^;]{1,300});',raw):
+                      print(' flag e source',shape(m.group(1)))
+              if p.name=='d0.java':
+                  for m in re.finditer(r'\b(?:c6Var\w*)\.a\s*\(',code):
+                      a=args(raw,m.end())
+                      if len(a)==2 and a[0].strip() in ('"proType"','"data"'):
+                          print(' SDK field',shape(a[0]),'<-',shape(a[1]))
+              if p.name=='c0.java':
+                  for m in re.finditer(r'\b(?:x6\.g|c6Var\w*\.a|map\.put|new\s+c6|d)\s*\(',code):
+                      a=args(raw,m.end())
+                      if any(re.search(r'\b(?:str2|str3|mapG|map)\b',clean(x)) for x in a):
+                          val=(m.group().strip(),tuple(shape(x) for x in a[:5]))
+                          if val not in seen:print(' common request call',val);seen.add(val)
+          # Only trace explicit references to SDK flag e; never dump constants or source.
+          for p in sorted(root.rglob('*.java')):
+              if 'midea' not in p.parts:continue
+              raw=p.read_text(errors='replace');code=clean(raw)
+              for m in re.finditer(r'\b(?:com\.midea\.iot\.sdk\.)?a\.e\s*=\s*([^;]{1,300});',raw):
+                  # Confirm the identifier occurs outside a string or comment.
+                  if 'a.e' not in code[m.start():m.end()]:continue
+                  print(' SDK FLAG WRITE',p.relative_to(root),shape(m.group(1)))
+          # Report presence of explicit cipher modes only, not key values.
+          for p in sorted(pkg.rglob('*.java')):
+              raw=p.read_text(errors='replace')
+              modes=sorted(set(re.findall(r'AES/(?:CBC|ECB)/(?:PKCS5Padding|PKCS7Padding|NoPadding)',raw)))
+              if modes:print(' CIPHER MODE',p.name,','.join(modes))
+          PY
