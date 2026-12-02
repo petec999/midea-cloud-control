@@ -84,3 +84,75 @@ jobs:
               if params:
                   print(' parameter names:', ', '.join(params[:60]))
           PY
+      - name: Trace CheckHelper call graph
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          root = pathlib.Path('/tmp/nethome-src/sources')
+          target = re.compile(r'^(CheckHelper|CheckUtil|CheckActivity|DeviceCheckDetailsActivity|CheckDetailsV2?|CheckDetailsResponse|GroupListResponse|GroupResponse|CarrierTechnicalAssistanceActivity|CarrierDeviceCheckActivity|CarrierDeviceCheckDetailsActivity|ICheckApiManger|ICheckActivity)\.java$')
+          interesting = re.compile(r'check|group|diagnos|detail|compressor|evaporat|condens|frequency|defrost|temperature|dataTransmit', re.I)
+          route = re.compile(r'/(?:acCheck|orac-check/icheck)/[A-Za-z0-9_/-]+')
+          ident = r'[A-Za-z_$][A-Za-z0-9_$]*'
+          assignment = re.compile(r'\b('+ident+r')\s*=\s*"(/(?:acCheck|orac-check/icheck)/[A-Za-z0-9_/-]+)"')
+          scrub_rx = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          decl = re.compile(r'\b(?:public|protected|private)\s+(?:(?:static|final|synchronized|abstract|native)\s+)*(?:[\w.$<>,?\[\]\s]+?)\s+('+ident+r')\s*\([^{};]*?\)\s*(?:throws\s+[\w.$,\s]+)?\{')
+          calls = re.compile(r'\b('+ident+r'(?:\s*\.\s*'+ident+r')+)\s*\(')
+          keys = re.compile(r'\b(?:put|opt|optString|optInt|optBoolean|optJSONObject|optJSONArray|getString|getInt|getJSONArray|getJSONObject|addProperty)\s*\(\s*"([A-Za-z_][A-Za-z0-9_]{0,64})"')
+          # Never publish literal values, headers, credentials, or decompiled source.
+          def clean(s):
+              return scrub_rx.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), s)
+          def methods(s):
+              masked = clean(s)
+              for m in decl.finditer(masked):
+                  start = m.end()
+                  depth = 1
+                  for i in range(start,len(masked)):
+                      ch = masked[i]
+                      if ch == '{': depth += 1
+                      elif ch == '}':
+                          depth -= 1
+                          if depth == 0:
+                              yield m.group(1), s[start:i], masked[start:i]
+                              break
+          def unique(a):
+              return list(dict.fromkeys(a))
+          paths = sorted(p for p in root.rglob('*.java') if 'midea' in p.parts)
+          sources = {p:p.read_text(errors='replace') for p in paths}
+          constants = {}
+          for p,s in sources.items():
+              for k,v in assignment.findall(s):
+                  constants[k] = v
+                  print('ROUTE CONSTANT', p.relative_to(root), k, v)
+          refs = re.compile(r'\b(?:'+ '|'.join(map(re.escape,constants)) + r')\b') if constants else re.compile(r'(?!)')
+          candidates = []
+          for p,s in sources.items():
+              if target.fullmatch(p.name) or (p.name != 'ServerPath.java' and (route.search(s) or refs.search(clean(s)))):
+                  candidates.append(p)
+          print('TRACE candidate classes:',len(candidates))
+          for p in candidates[:80]:
+              print('TRACE CLASS',p.relative_to(root))
+              s=sources[p]
+              for name,raw,masked in methods(s):
+                  if not (interesting.search(name) or refs.search(masked) or route.search(raw) or p.name in ('CheckHelper.java','CarrierTechnicalAssistanceActivity.java','ICheckApiManger.java')):
+                      continue
+                  call_names=unique(re.sub(r'\s+','',c) for c in calls.findall(masked))
+                  constructors=unique(re.findall(r'\bnew\s+('+ident+r'(?:\.'+ident+r')*)\s*\(',masked))
+                  used_keys=unique(keys.findall(raw))
+                  used_keys=[k for k in used_keys if not re.search(r'password|secret|token|key|auth|email|phone|account|credential',k,re.I)]
+                  print(' METHOD',name)
+                  if call_names: print('  calls:', ', '.join(call_names[:40]))
+                  if constructors: print('  types:', ', '.join(constructors[:20]))
+                  if used_keys: print('  JSON field names:', ', '.join(used_keys[:30]))
+                  rs=unique(refs.findall(masked))
+                  if rs: print('  route constants:', ', '.join(rs))
+                  es=unique(route.findall(raw))
+                  if es: print('  endpoint paths:', ', '.join(es))
+          # Find declarations and usages in the API layer, including group methods.
+          symbols = re.compile(r'\b(?:fetchGroupList|getAllGroupData|getSingleGroupObservable|getACCheckDetail|checkDevice|getCompressorFrequency|startACCheck|acCheckDetails|CheckDetailsV2|GroupListResponse|GroupResponse)\b')
+          for p,s in sources.items():
+              hits=unique(symbols.findall(clean(s)))
+              if hits and not p in candidates:
+                  print('CROSS REFERENCE',p.relative_to(root), ', '.join(hits))
+          if not any(p.name == 'CheckHelper.java' for p in candidates):
+              raise SystemExit('Missing CheckHelper: cannot verify trace')
+          PY
