@@ -1,0 +1,150 @@
+name: AirHome targeted datapoint provenance
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-datapoint-provenance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Prepare pinned open source Hermes parser
+        run: |
+          set -eu
+          git init -q /tmp/hermes-dec
+          git -C /tmp/hermes-dec fetch -q --depth=1 https://github.com/P1sec/hermes-dec.git 2e796663e1fedb93dca51060797ebf3327b3fedb
+          git -C /tmp/hermes-dec checkout -q --detach FETCH_HEAD
+          test "$(git -C /tmp/hermes-dec rev-parse HEAD)" = 2e796663e1fedb93dca51060797ebf3327b3fedb
+      - name: Identify the origin of previously matched engineering labels and datapoints
+        run: |
+          PYTHONPATH=/tmp/hermes-dec/src python - <<'PY'
+          import collections,contextlib,io,json,re,struct,unicodedata,zipfile
+          from hermes_dec.parsers.hbc_file_parser import HBCReader
+          from hermes_dec.parsers.hbc_bytecode_parser import parse_hbc_bytecode
+          from hermes_dec.parsers.hbc_opcodes.def_classes import OperandMeaning
+          from hermes_dec.parsers.serialized_literal_parser import unpack_slp_array,TagType
+
+          # Target only functions recovered by the completed operand/literal
+          # analyses of this exact verified package. Never output app strings,
+          # URLs, bytecode, secrets or device/account data.
+          wanted={9946,11847,11848,11849,11850,11851,25996,26080}
+          data_functions={25996,26080}
+          groups={
+              'datapoint': {'datapoint','datapoints'},
+              'device': {'device','devices','deviceid','devicetype','devicemodel','devicestate','devicedata','devicestatus','appliance','appliances','serialnumber','deviceinfo'},
+              'device_read': {'getdevice','getdevices','getdevicelist','getdeviceinfo','getdevicestatus','getdevicedata','getdeviceproperties','getstatus','getdata','getproperties','getattributes','refreshdevice','readproperty'},
+              'provider_midea': {'midea','msmart','mideamodule','mideadevice','nethome','nethomeplus'},
+              'provider_gree': {'gree','greemodule','greedevice'},
+              'provider_airwell': {'airwell','airhome','pairingairwell','pairingairwellmodule'},
+              'provider_other': {'netatmo','apsystems','enphase','tuya','shelly'},
+              'model_hdh': {'hdh','hdhc','awhdh012n91','00000q18'},
+              'hydronic': {'wellea','heatpump','hydronic','watertemperature','waterheater','dhw','ballon','tanktemperature'},
+              'climate': {'airconditioner','climatisation','climatiseur','compressor','compresseur','defrost','heating','cooling','hvac','temperature','indoortemperature','outdoortemperature','targettemperature','fanspeed'},
+              'energy': {'energy','consumption','energyconsumption','powerconsumption','energyusage','electricity','power','kwh','watt','watts','instantaneouspower','realtimepower','consommation'},
+              'chart': {'chart','charts','linechart','barchart','series','dataset','datasets','labels','points','point','xaxis','yaxis','axis','axes','legend','plot','svg','path','stroke','fill','coordinates','tooltip','ticks','viewbox','animation','animated','gradient','scale','domain','range'},
+              'history': {'history','historical','timestamp','startdate','enddate','date','dates','interval','period','aggregation','duration','resolution','granularity'},
+              'property': {'properties','property','attributes','attribute','value','values','name','type','unit','code','data','state','status','model','id','key','index','min','max','x','y'},
+              'network_read': {'get','getquery','getquerydata','getquerykey','query','querykey','queryfn','usequery','fetch','fetchdata','request','response','http','axios','url','baseurl','json','params','headers','getrequest','endpoint'},
+              'events': {'subscribe','subscription','addlistener','removelistener','onmessage','ondata','onchange','event','events','listener','listeners','nativemodules','nativeeventemitter'},
+              'localization': {'translation','translations','locale','locales','i18n','language','languages','message','messages','label','title','description','frfr','enus','plpl'},
+              'icons': {'car-defrost-front','car-defrost-rear','car-seat-heater','car-seat-cooler','snowflake','snowflake-melt','air-conditioner','heat-pump','materialcommunityicons','materialicons','glyphmap','icon','icons','fontawesome','fontfamily'},
+          }
+          def norm(s):
+              return ''.join(c for c in unicodedata.normalize('NFKD',s.casefold()) if c.isascii() and c.isalnum())
+          groups={k:{norm(x) for x in v} for k,v in groups.items()}
+          def classify(s):
+              if not isinstance(s,str):return set()
+              n=norm(s) if len(s)<=120 else ''
+              cats={k for k,v in groups.items() if n in v}
+              if re.search(r'(?i)compressor|compresseur|kompressor|sprężark|defrost|dégivrage|degivrage|odszrania',s):cats.add('engineering_phrase')
+              if re.search(r'(?i)(?:^|[/._-])(?:datapoints?|consumption|energy|devices?|status|history)(?:[/._-]|$)',s) and (s.startswith('/') or s.startswith('https://')):cats.add('read_route_shape')
+              return cats
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              files=[i for i in z.infolist() if i.filename.endswith('.bundle') and i.file_size<=40*1024**2]
+              if len(files)!=1:raise SystemExit('Unexpected bundle inventory')
+              raw=z.read(files[0])
+          if len(raw)<12 or raw[:8]!=bytes.fromhex('c61fbc03c103191f') or struct.unpack_from('<I',raw,8)[0]!=96:raise SystemExit('Unsupported bundle format')
+          with open('/dev/null','w') as sink:
+              with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                  r=HBCReader();r.read_whole_file(io.BytesIO(raw))
+          if max(wanted)>=len(r.function_headers):raise SystemExit('Function index mismatch')
+          tags={i:t for i,s in enumerate(r.strings) if (t:=classify(s))}
+          string_types={TagType.LongStringTag,TagType.ShortStringTag,TagType.ByteStringTag}
+          refs={};children=collections.defaultdict(set);parents=collections.defaultdict(set);errors=collections.Counter()
+          specific={}
+          def read_lit(buf,offset,count):
+              if not 0<=count<=65535 or not 0<=offset<=len(buf):raise ValueError('literal bounds')
+              out=unpack_slp_array(buf[offset:],count,96).items
+              if len(out)!=count:raise ValueError('incomplete literal buffer')
+              return out
+          def category(x):
+              return tags.get(x.value,set()) if x.tag_type in string_types else set()
+          def pua(x):
+              return x.tag_type==TagType.IntegerTag and isinstance(x.value,int) and (0xe000<=x.value<=0xf8ff or 0xf0000<=x.value<=0xffffd or 0x100000<=x.value<=0x10fffd)
+          for fid,header in enumerate(r.function_headers):
+              counts=collections.Counter();objects=[]
+              try:
+                  for ins in parse_hbc_bytecode(header,r):
+                      for n,operand in enumerate(ins.inst.operands,1):
+                          val=getattr(ins,'arg'+str(n))
+                          if operand.operand_meaning==OperandMeaning.string_id:
+                              counts.update(tags.get(val,()))
+                          elif operand.operand_meaning==OperandMeaning.function_id and 0<=val<len(r.function_headers):
+                              children[fid].add(val);parents[val].add(fid)
+                      if fid not in wanted:continue
+                      if ins.inst.name in ('NewObjectWithBuffer','NewObjectWithBufferLong'):
+                          keys=read_lit(r.object_keys,ins.arg4,ins.arg3)
+                          vals=read_lit(r.object_values,ins.arg5,ins.arg3)
+                          keycats=collections.Counter(c for x in keys for c in category(x))
+                          valcats=collections.Counter(c for x in vals for c in category(x))
+                          matches=[]
+                          for k,v in zip(keys,vals):
+                              kc=category(k);vc=category(v)
+                              if 'engineering_phrase' in kc|vc or 'datapoint' in kc|vc:
+                                  matches.append({'key_categories':sorted(kc),'value_categories':sorted(vc),'value_type':v.tag_type.name,'unicode_private_use_codepoint':pua(v)})
+                          if matches or keycats.get('icons') or valcats.get('icons'):
+                              objects.append({'pairs':len(keys),'private_use_integer_values':sum(pua(v) for v in vals),'key_categories':dict(keycats),'value_categories':dict(valcats),'matched_pairs':matches[:30]})
+                      elif ins.inst.name in ('NewArrayWithBuffer','NewArrayWithBufferLong'):
+                          vals=read_lit(r.arrays,ins.arg4,ins.arg3)
+                          vc=collections.Counter(c for x in vals for c in category(x))
+                          if vc:objects.append({'array_items':len(vals),'value_categories':dict(vc)})
+              except Exception as exc:
+                  errors[type(exc).__name__]+=1
+              if counts:refs[fid]=counts
+              if fid in wanted:specific[fid]={'direct':dict(counts),'literals':objects[:25]}
+          print('FUNCTION_COUNT',len(r.function_headers),'DECODE_ERRORS',dict(errors))
+          for fid in sorted(wanted):
+              print('TARGET_FUNCTION',fid,json.dumps(specific[fid],sort_keys=True))
+          # Structural scope: parent references and their bounded local siblings.
+          # The global/module table can have thousands of children; exclude it.
+          for fid in sorted(data_functions):
+              visited={fid};frontier={fid}
+              for depth in (1,2,3):
+                  nextset={p for x in frontier for p in parents[x] if p not in visited}
+                  nextset={p for p in nextset if len(children[p])<=180}
+                  if not nextset:break
+                  visited.update(nextset);frontier=nextset
+                  for p in sorted(nextset)[:10]:
+                      scope=children[p]|{p}
+                      counts=collections.Counter()
+                      for member in scope:counts.update(refs.get(member,{}))
+                      print('DATAPOINT_PARENT_SCOPE',json.dumps({'target':fid,'depth':depth,'parent':p,'scope_functions':len(scope),'direct':dict(refs.get(p,{})),'scope_categories':dict(counts)},sort_keys=True))
+              own=children[fid]|{fid}
+              counts=collections.Counter()
+              for member in own:counts.update(refs.get(member,{}))
+              print('DATAPOINT_CHILD_SCOPE',json.dumps({'target':fid,'scope_functions':len(own),'categories':dict(counts)},sort_keys=True))
+          print('LIMITATION','Static function adjacency is not call execution. No new measured values or authorization path.')
+          print('AIRHOME_DATAPOINT_PROVENANCE_COMPLETE')
+          PY
