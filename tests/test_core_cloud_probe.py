@@ -279,6 +279,33 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("udp_discovery_version", result)
             self.assertNotIn("appliance_protocol_code", result)
 
+    def test_advertised_module_metadata_is_revalidated_before_report(self):
+        for transport, connection, label, server, maximum, active, valid in (
+            (False, False, "210001012312", False, 4, 0, True),
+            (False, False, "secret-string", 1, 3, 4, False),
+            (True, True, "210001012312", True, 4, 1, False),
+            (None, None, "210001012312", True, 4, 1, False),
+            (False, False, "000000000000", None, True, False, False),
+        ):
+            found = SimpleNamespace(safe_summary=lambda: {
+                "transport_metadata_conflict": transport,
+                "connection_metadata_conflict": connection,
+                "advertised_protocol_version": label,
+                "advertised_server_connected": server,
+                "advertised_max_tcp_count": maximum,
+                "advertised_current_tcp_count": active,
+            })
+            result = worker.safe_discovery_summary(found)
+            if valid:
+                self.assertEqual(result["advertised_protocol_version"], label)
+                self.assertIs(result["advertised_server_connected"], server)
+                self.assertEqual(result["advertised_max_tcp_count"], maximum)
+                self.assertEqual(result["advertised_current_tcp_count"], active)
+            else:
+                for key in ("advertised_protocol_version", "advertised_server_connected",
+                            "advertised_max_tcp_count", "advertised_current_tcp_count"):
+                    self.assertNotIn(key, result)
+
     async def test_discovery_failure_stops_without_queries_or_claiming_unsupported(self):
         discovery, factory, lan, _ = self.lan_fixture()
         error = worker.LanSetupFailed('discovery_timeout', 'discovery')

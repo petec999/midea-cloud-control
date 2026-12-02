@@ -428,6 +428,50 @@ class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
                                       HOST, IDENTIFIER, include_transport_metadata=True)
         self.assertEqual(result[6:8], (3, None))
 
+    async def test_advertised_version_and_connection_counts_are_bounded(self):
+        name = b"net_ac_test"
+        base = 41 + len(name)
+        payload = bytearray(model_discovery_payload(name=name))
+        payload.extend(bytes(37))
+        payload[base + 28:base + 34] = bytes.fromhex("210001012312")
+        payload[base + 34:base + 37] = bytes((1, 4, 2))
+        frame = discovery_frame(version=3, payload_override=payload)
+        found = await self.fake_discover([(frame, HOST)])
+        summary = found.safe_summary()
+        self.assertEqual(summary["advertised_protocol_version"], "210001012312")
+        self.assertIs(summary["advertised_server_connected"], True)
+        self.assertEqual(summary["advertised_max_tcp_count"], 4)
+        self.assertEqual(summary["advertised_current_tcp_count"], 2)
+
+        # A change in live counts invalidates only the connection snapshot.
+        changed = bytearray(payload)
+        changed[base + 36] = 3
+        found = await self.fake_discover([
+            (frame, HOST),
+            (discovery_frame(version=3, payload_override=changed), HOST),
+        ])
+        summary = found.safe_summary()
+        self.assertIs(summary["connection_metadata_conflict"], True)
+        self.assertNotIn("advertised_server_connected", summary)
+        self.assertNotIn("advertised_current_tcp_count", summary)
+        self.assertEqual(summary["advertised_protocol_version"], "210001012312")
+
+        # Missing or structurally invalid metadata never becomes a measurement.
+        changed[base + 28] = 0xff
+        changed[base + 34:base + 37] = bytes((3, 1, 5))
+        found = await self.fake_discover([
+            (discovery_frame(version=3, payload_override=changed), HOST),
+        ])
+        summary = found.safe_summary()
+        for key in ("advertised_protocol_version", "advertised_server_connected",
+                    "advertised_max_tcp_count", "advertised_current_tcp_count"):
+            self.assertNotIn(key, summary)
+        short = payload[:base + 33]
+        found = await self.fake_discover([
+            (discovery_frame(version=3, payload_override=short), HOST),
+        ])
+        self.assertNotIn("advertised_protocol_version", found.safe_summary())
+
     async def test_v3_trailer_classified_without_disclosing_id(self):
         frame = discovery_frame(version=3)
         cases = (
