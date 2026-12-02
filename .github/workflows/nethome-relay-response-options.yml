@@ -1,0 +1,91 @@
+name: NetHome cloud relay response options audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-relay-response-options.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Locate actual cloud reply options and their assignment sites
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          target=re.compile(r'"(?:isFull|waitResp|funId)"|\b(?:setIsFull|setWaitResp|getIsFull|getWaitResp|isFull|waitResp)\b')
+          route=re.compile(r'(?:appliance/transparent/send(?:/new)?)')
+          # Output only fixed parameter names, known boolean literals and method names.
+          # Never publish APK source, raw requests, identifiers, credentials, or keys.
+          string_rx=r'"(?:\\.|[^"\\])*"'
+          mask=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|'+string_rx+r"|'(?:\\.|[^'\\])*'")
+          def clean(s):return mask.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?([A-Za-z_$][\w$]*)\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          calls=re.compile(r'\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(')
+          allowed_value=re.compile(r'(?:true|false|"true"|"false"|0|1|"0"|"1"|"0000"|"0008")$')
+          interesting=re.compile(r'(?:send|transparent|reply|response|wait|full|query|request|deviceData|applianceData)',re.I)
+          private=re.compile(r'(?:auth|token|key|secret|password|credential|serial|mac|account|email)',re.I)
+          put=re.compile(r'\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(\s*"(isFull|waitResp|funId)"\s*,\s*([^,\n;]{1,140})')
+          assignment=re.compile(r'\b(?:this\.)?(isFull|waitResp)\s*=\s*([^;\n]{1,100});')
+          setter=re.compile(r'\b(setIsFull|setWaitResp)\s*\(\s*([^)\n]{1,100})\)')
+          def shape(value):
+              value=value.strip().rstrip(')').strip()
+              return value if allowed_value.fullmatch(value) else '<dynamic>'
+          paths=list((root/'com/midea').rglob('*.java'))
+          count=0;sites=0
+          for p in sorted(paths):
+              raw=p.read_text(errors='replace')
+              if not (target.search(raw) or route.search(raw)):continue
+              count+=1
+              code=clean(raw)
+              print('RELAY CLASS',p.relative_to(root),'route',bool(route.search(raw)))
+              for m in decl.finditer(code):
+                  name=m.group(1)
+                  if name in ('if','for','while','switch','catch','try','synchronized'):continue
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if depth:continue
+                  body=raw[start:end]
+                  if not (target.search(body) or route.search(body)):continue
+                  if private.search(name):continue
+                  print(' METHOD',name)
+                  for match in put.finditer(body):
+                      sites+=1
+                      print('  PARAMETER',match.group(2),'value',shape(match.group(3)))
+                  for match in assignment.finditer(body):
+                      sites+=1
+                      print('  ASSIGN',match.group(1),'value',shape(match.group(2)))
+                  for match in setter.finditer(body):
+                      sites+=1
+                      print('  SETTER',match.group(1),'value',shape(match.group(2)))
+                  invoked=list(dict.fromkeys(x for x in calls.findall(code[start:end]) if interesting.search(x) and not private.search(x)))
+                  if invoked:print('  RELATED CALLS',','.join(invoked[:25]))
+          print('RELAY SUMMARY', 'candidate classes',count,'assignment sites',sites)
+          print('RELAY RESPONSE OPTIONS AUDIT COMPLETE')
+          PY
