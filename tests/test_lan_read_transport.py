@@ -330,6 +330,42 @@ class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found.safe_summary()["protocol_subtype"], 0)
                 self.assertIs(found.safe_summary()["model_metadata_conflict"], False)
 
+    async def test_extended_discovery_reports_versions_and_conflicts_only(self):
+        name = b"net_ac_test"
+        base = 41 + len(name)
+        payload = bytearray(model_discovery_payload(name=name))
+        payload.extend(b"\x00" * 40)
+        payload[base + 4:base + 8] = (3).to_bytes(4, "little")
+        payload[base + 8] = 8
+        payload[base + 37:base + 53] = b"PRIVATE-TAIL-ID!"
+        frame = discovery_frame(version=3, payload_override=payload)
+        found = await self.fake_discover([(frame, HOST)])
+        summary = found.safe_summary()
+        self.assertEqual(summary["udp_discovery_version"], 3)
+        self.assertEqual(summary["appliance_protocol_code"], 8)
+        self.assertIs(summary["transport_metadata_conflict"], False)
+        self.assertNotIn("PRIVATE-TAIL-ID", json.dumps(summary))
+        self.assertNotIn(b"PRIVATE-TAIL-ID!".hex(), json.dumps(summary))
+
+        changed = bytearray(payload)
+        changed[base + 4:base + 8] = (4).to_bytes(4, "little")
+        found = await self.fake_discover([
+            (frame, HOST),
+            (discovery_frame(version=3, payload_override=changed), HOST),
+        ])
+        summary = found.safe_summary()
+        self.assertIs(summary["transport_metadata_conflict"], True)
+        self.assertNotIn("udp_discovery_version", summary)
+        self.assertNotIn("appliance_protocol_code", summary)
+
+        short = bytes(payload[:base + 7])
+        result = lan._parse_discovery(discovery_frame(payload_override=short), HOST,
+                                      IDENTIFIER, include_transport_metadata=True)
+        self.assertEqual(result[6:8], (None, None))
+        result = lan._parse_discovery(discovery_frame(payload_override=payload[:base + 8]),
+                                      HOST, IDENTIFIER, include_transport_metadata=True)
+        self.assertEqual(result[6:8], (3, None))
+
     async def test_v3_trailer_classified_without_disclosing_id(self):
         frame = discovery_frame(version=3)
         cases = (
