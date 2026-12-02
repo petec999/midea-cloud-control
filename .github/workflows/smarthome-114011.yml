@@ -1,0 +1,62 @@
+name: SmartHome pairing error 114011 audit
+on:
+  push:
+    paths:
+      - '.github/workflows/smarthome-114011.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/smarthome.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/smarthome.xapk' | sha256sum -c
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/smarthome.xapk com.midea.ai.overseas.apk > /tmp/smarthome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/smarthome-src /tmp/smarthome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/smarthome-src/sources
+      - name: Identify exact error-code mapping without publishing app source
+        run: |
+          python - <<'PY'
+          import pathlib,re,zipfile,collections
+          root=pathlib.Path('/tmp/smarthome-src/sources')
+          target=re.compile(r'(?<![\w])(?:114011|0x'+format(114011,'x')+r')(?![\w])',re.I)
+          word=re.compile(r'[A-Za-z_$][\w$]*')
+          semantic=re.compile(r'(?i)pair|bind|config|connect|register|router|network|wifi|wlan|appliance|device|timeout|error|fail|support|region|cloud|server|ssid|hotspot|provision|offline|online|result|status')
+          blocked=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          literal=re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          source_matches=0
+          for p in root.rglob('*.java'):
+              s=p.read_text(errors='replace')
+              for m in target.finditer(s):
+                  source_matches+=1
+                  if source_matches>100:continue
+                  around=s[max(0,m.start()-450):min(len(s),m.end()+450)]
+                  names=list(dict.fromkeys(v for v in word.findall(literal.sub(' ',around)) if semantic.search(v) and not blocked.search(v)))
+                  constants=re.findall(r'\b([A-Za-z_$][\w$]*)\s*=\s*(?:114011|0x'+format(114011,'x')+r')\b',around,re.I)
+                  print('CODE MATCH',p.relative_to(root),'line',s.count('\n',0,m.start())+1,'constants',[x for x in constants if not blocked.search(x)],'context identifiers',names[:40])
+          print('SOURCE MATCH COUNT',source_matches)
+          # Text resources may encode a display error rather than a Java constant.
+          # Count exact numeric references only; never dump asset content.
+          with zipfile.ZipFile('/tmp/smarthome.apk') as apk:
+              hits=0
+              for info in apk.infolist():
+                  if info.file_size>32*1024**2 or not info.filename.startswith(('assets/','res/')) or not info.filename.endswith(('.xml','.json','.js','.html','.txt','.properties','.bundle','.map')):continue
+                  data=apk.read(info)
+                  n=len(list(target.finditer(data.decode('utf-8',errors='ignore'))))
+                  if n:
+                      hits+=n
+                      if hits<=1000:print('RESOURCE MATCH',info.filename,'count',n)
+              print('RESOURCE MATCH COUNT',hits)
+          print('PAIRING CODE AUDIT COMPLETE')
+          PY
