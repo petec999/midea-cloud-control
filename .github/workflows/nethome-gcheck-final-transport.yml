@@ -1,0 +1,113 @@
+name: NetHome gcheck final transport trace
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-gcheck-final-transport.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Trace specific transport flag and common request envelope
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          sdk=root/'com/midea/iot/sdk'
+          ident=r'[A-Za-z_$][\w$]*'
+          qual=ident+r'(?:\.'+ident+r')*'
+          blocked=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          mask=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return mask.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          def safe(s):return not blocked.search(s)
+          allowed={'','0xAC','0xac','AC','ac','app2base/data/transmit','app2base/data/transmit/new','/v1/','v1/','/','serviceUrl','proType','param','params','data','returnData','applianceId','format','src','stamp','appId','language','GET','POST','AES/CBC/PKCS5Padding','AES/ECB/PKCS5Padding','AES/CBC/NoPadding'}
+          def shape(s):
+              s=s.strip()
+              if not safe(s):return '<redacted>'
+              if re.fullmatch(r'"[^"\n]*"',s):
+                  v=s[1:-1]
+                  return repr(v) if v in allowed else '<literal>'
+              if re.fullmatch(r'(?:true|false|null|[0-9]{1,3})',s):return s
+              if re.fullmatch(qual,s):return s
+              # Show expression identifiers and approved literals only, never source.
+              names=list(dict.fromkeys(re.findall(qual,clean(s))))
+              literals=[v for v in re.findall(r'"([^"\n]{0,80})"',s) if v in allowed]
+              return 'refs='+','.join(v for v in names[:30] if safe(v))+' approved_literals='+repr(literals)
+          def args(s,start):
+              pos=start;depth=0;q=None;esc=False;out=[]
+              for i in range(start,len(s)):
+                  c=s[i]
+                  if q:
+                      if esc:esc=False
+                      elif c=='\\':esc=True
+                      elif c==q:q=None
+                  elif c in ('"',"'"):q=c
+                  elif c in '([{':depth+=1
+                  elif c==')' and depth==0:return out+[s[pos:i]]
+                  elif c in ')]}':depth-=1
+                  elif c==',' and depth==0:out.append(s[pos:i]);pos=i+1
+              return []
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?('+ident+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          calls=re.compile(r'\b('+qual+r')\s*\(')
+          def methods(raw):
+              code=clean(raw)
+              for m in decl.finditer(code):
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if not depth:yield m.group(1),m.group(2),raw[start:end],code[start:end]
+          # Resolve the known write to the SDK route flag instead of rescanning all classes.
+          p=root/'com/midea/iot/msmart/g/c.java'
+          raw=p.read_text(errors='replace');code=clean(raw)
+          for m in re.finditer(r'\b(?:com\.midea\.iot\.sdk\.)?a\.e\s*=\s*([^;]{1,500});',raw):
+              if 'a.e' not in code[m.start():m.end()]:continue
+              print('FLAG WRITE RHS',shape(m.group(1)))
+          targets=[sdk/'d0.java',sdk/'c0.java',sdk/'c6.java',sdk/'u2.java',sdk/'x6.java',sdk/'u.java',p]
+          targets+=list(root.rglob('SeverCons.java'))+list(root.rglob('EncodeAndDecodeUtils.java'))
+          for p in dict.fromkeys(targets):
+              if not p.is_file():continue
+              raw=p.read_text(errors='replace')
+              print('TARGET',p.relative_to(root))
+              if p.name=='SeverCons.java':
+                  for m in re.finditer(r'\bSERVER_TYPE\s*=\s*([^;]{1,300});',raw):
+                      print(' SERVER_TYPE',shape(m.group(1)))
+              for name,params,body,code in methods(raw):
+                  if not safe(name) or name in ('if','for','while','catch','switch','try','else'):continue
+                  relevant=(p.name=='d0.java' and ('d.a.h' in code or 'AppToBaseDataTransmitResult' in code)) or (p.name=='c0.java' and ('x6.g' in code or 'new c6' in code)) or (p.name=='u2.java' and name in ('a','b') and params.count('String')>=3) or (p.name=='x6.java' and name in ('a','g') and 'String' in params) or (p.name=='EncodeAndDecodeUtils.java' and ('AES/CBC' in body or 'AES/ECB' in body)) or (p.name=='c6.java' and name in ('a','b','g','h')) or (p.name=='u.java' and name in ('f','g','j','l')) or (p.name=='c.java' and 'a.e' in code)
+                  if not relevant:continue
+                  print(' METHOD',name,'parameters',','.join(v for v in re.findall(ident,params) if safe(v)))
+                  for m in re.finditer(r'\breturn\s+([^;]{1,700});',body):
+                      print('  return shape',shape(m.group(1)))
+                  seen=set()
+                  for cm in calls.finditer(code):
+                      callee=cm.group(1)
+                      if not safe(callee) or callee in ('if','for','while','switch','catch','new','return','throw','super'):continue
+                      entry=(callee,tuple(shape(x) for x in args(body,cm.end())[:8]))
+                      if entry not in seen:print('  call',entry);seen.add(entry)
+                      if len(seen)>=55:break
+          PY
