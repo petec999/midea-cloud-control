@@ -156,3 +156,65 @@ jobs:
           if not any(p.name == 'CheckHelper.java' for p in candidates):
               raise SystemExit('Missing CheckHelper: cannot verify trace')
           PY
+      - name: Trace group request construction
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          target={'CheckHelper.java','FactoryDataBody.java','GroupFirstStatus.java','GroupSeventhStatus.java','GroupListResponse.java','GroupResponse.java','RequestUtils.java','TransportManager.java','ServerPath.java'}
+          symbol=re.compile(r'fetchGroupList|getSingleGroupObservable|getAllGroupData|queryGroupFirstRequest|queryGroupSeventhRequest|transportCmd41ForGroup')
+          ident=r'[A-Za-z_$][A-Za-z0-9_$]*'
+          # Preserve positions while masking comments and literals.
+          scrub=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):
+              return scrub.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          method=re.compile(r'(?m)^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic)\s+)*(?:[\w.$<>,?\[\] ]+?)\s+('+ident+r')\s*\([^{};]*?\)\s*(?:throws\s+[\w.$,\s]+)?\{')
+          path_re=re.compile(r'"(/(?:[A-Za-z][A-Za-z0-9_-]*/)+[A-Za-z][A-Za-z0-9_-]*)"')
+          # Only diagnostic routes, never credentials or source bodies.
+          def is_route(x):
+              return bool(re.search(r'check|group|diagnos|app2base|appliance|transport|proxy',x,re.I))
+          def unique(items):
+              return list(dict.fromkeys(items))
+          for p in sorted(root.rglob('*.java')):
+              if p.name not in target and p.name != 'BusinessApi.java':
+                  continue
+              raw=p.read_text(errors='replace')
+              masked=clean(raw)
+              print('GROUP TRACE CLASS',p.relative_to(root))
+              if p.name=='ServerPath.java':
+                  for k,v in re.findall(r'('+ident+r')\s*=\s*"(/[^"\s]+)"',raw):
+                      if is_route(v): print(' ROUTE',k,v)
+                  continue
+              for m in method.finditer(masked):
+                  name=m.group(1)
+                  if p.name in ('CheckHelper.java','FactoryDataBody.java','BusinessApi.java','RequestUtils.java','TransportManager.java') and not (symbol.search(name) or (p.name in ('RequestUtils.java','TransportManager.java') and re.search(r'request|transport|send',name,re.I))):
+                      continue
+                  if name in ('if','for','while','switch','catch','try'):
+                      continue
+                  start=m.end()
+                  depth=1
+                  end=start
+                  for end in range(start,len(masked)):
+                      if masked[end]=='{': depth+=1
+                      elif masked[end]=='}':
+                          depth-=1
+                          if depth==0: break
+                  if depth: continue
+                  body=raw[start:end]
+                  code=masked[start:end]
+                  print(' METHOD',name)
+                  # Include chained calls and synthetic lambda targets.
+                  calls=unique(re.findall(r'\.\s*('+ident+r')\s*\(',code))
+                  if calls: print('  calls:',', '.join(calls[:50]))
+                  routes=unique(x for x in path_re.findall(body) if is_route(x))
+                  if routes: print('  routes:',', '.join(routes[:20]))
+                  constants=unique(re.findall(r'\b(?:ServerPath|FactoryDataBody|TransportManager|RequestUtils|MSmartConstant)\s*\.\s*('+ident+r')',code))
+                  if constants: print('  referenced symbols:',', '.join(constants[:30]))
+                  keys=unique(re.findall(r'\b(?:put|get|optString|getString|optInt|getInt|optJSONObject|optJSONArray)\s*\(\s*"([A-Za-z_][A-Za-z0-9_]{0,64})"',body))
+                  keys=[k for k in keys if not re.search(r'password|secret|token|key|auth|email|phone|account|credential',k,re.I)]
+                  if keys: print('  field names:',', '.join(keys[:30]))
+                  # Capture array indices and small numeric operands, not full bytecode.
+                  if p.name in ('FactoryDataBody.java','GroupFirstStatus.java','GroupSeventhStatus.java'):
+                      indices=unique(re.findall(r'\[\s*(0[xX][0-9a-fA-F]{1,2}|[0-9]{1,2})\s*\]',code))
+                      if indices: print('  byte indices:',', '.join(indices[:40]))
+          PY
