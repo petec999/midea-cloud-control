@@ -34,6 +34,7 @@ from cloud_new_transport import (
 
 _MAX_PACKET_BYTES = 4096
 _DISCOVERY_SECONDS = 3
+_FIXED_RECEIVE_PORTS = (7083, 15000)
 _DISCOVERY_PROOF = object()
 _PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -99,6 +100,8 @@ class DiscoveredAppliance:
     udp_discovery_version: int | None = None
     appliance_protocol_code: int | None = None
     transport_metadata_conflict: bool = False
+    fixed_receive_ports_open: tuple[int, ...] | None = None
+    matching_receive_channels: tuple[str, ...] | None = None
 
     def __repr__(self):
         return "DiscoveredAppliance(<redacted>)"
@@ -124,6 +127,10 @@ class DiscoveredAppliance:
                     result["udp_discovery_version"] = self.udp_discovery_version
                 if self.appliance_protocol_code is not None:
                     result["appliance_protocol_code"] = self.appliance_protocol_code
+        if self.fixed_receive_ports_open is not None:
+            result["fixed_receive_ports_open"] = list(self.fixed_receive_ports_open)
+        if self.matching_receive_channels is not None:
+            result["matching_receive_channels"] = list(self.matching_receive_channels)
         return result
 
 
@@ -247,6 +254,7 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.udp_discovery_version = None
         self.appliance_protocol_code = None
         self.transport_metadata_conflict = False
+        self.matching_receive_channels = set()
 
     def connection_made(self, transport):
         self.transport = transport
@@ -257,7 +265,7 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         except Exception:
             self.network_error = True
 
-    def datagram_received(self, data, addr):
+    def datagram_received(self, data, addr, *, channel="ephemeral"):
         try:
             result = _parse_discovery(
                 data, addr[0], self.expected_id, include_transport_metadata=True)
@@ -267,6 +275,7 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         if result is None:
             return
         self.matching_responses += 1
+        self.matching_receive_channels.add(channel)
         endpoint = result[:3]
         self.advertised_ip_mismatch |= result[3]
         if self.match is not None and endpoint != self.match:
@@ -305,39 +314,90 @@ class _DiscoveryProtocol(asyncio.DatagramProtocol):
         self.network_error = True
 
 
-async def discover_appliance(expected_appliance_id, timeout=3):
-    """One fixed broadcast per known UDP port; listen for at most 3 seconds."""
+class _FixedDiscoveryReceiver(asyncio.DatagramProtocol):
+    """Receive-only adapter sharing the selected-appliance validator."""
+    def __init__(self, collector, port):
+        self.collector = collector
+        self.port = port
+        self.transport = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        self.collector.datagram_received(data, addr, channel=str(self.port))
+
+
+async def discover_appliance(expected_appliance_id, timeout=3, *, listen_fixed_ports=False):
+    """Two fixed broadcasts; optionally listen on the official app's reply ports.
+
+    Fixed listeners are for discovery-only diagnostics, not authentication.
+    Bind exclusively; skip an occupied port rather than competing with its owner.
+    All sockets share the original time budget and selected-appliance validator.
+    """
     try:
         identifier = _canonical_id(expected_appliance_id)
     except ValueError:
         raise LanReadError("read_not_allowed", stage="discovery", udp_datagrams_sent=0) from None
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= _DISCOVERY_SECONDS:
         raise ValueError("Discovery timeout must be between zero and three seconds")
+    if type(listen_fixed_ports) is not bool:
+        raise ValueError("Fixed-port option must be Boolean")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     protocol = _DiscoveryProtocol(identifier)
+    receivers = []
+    opened = []
     transport = None
+
+    def failure(status):
+        error = LanReadError(status, stage="discovery", udp_datagrams_sent=protocol.sent)
+        if listen_fixed_ports:
+            error.details["fixed_receive_ports_open"] = list(opened)
+            error.details["matching_receive_channels"] = sorted(protocol.matching_receive_channels)
+        return error
+
     try:
+        # wuwentao/midea-lan ff20599d: official app receives on 7083/15000
+        # alongside its ephemeral send socket. These ports never transmit.
+        if listen_fixed_ports:
+            for port in _FIXED_RECEIVE_PORTS:
+                receiver = _FixedDiscoveryReceiver(protocol, port)
+                receivers.append(receiver)
+                try:
+                    fixed_transport, _ = await asyncio.wait_for(
+                        loop.create_datagram_endpoint(
+                            lambda: receiver, local_addr=("0.0.0.0", port),
+                            family=socket.AF_INET, allow_broadcast=True),
+                        timeout=max(0, deadline - loop.time()))
+                    receiver.transport = fixed_transport
+                    opened.append(port)
+                except OSError:
+                    # An existing listener or unavailable port is non-fatal.
+                    continue
         transport, _ = await asyncio.wait_for(loop.create_datagram_endpoint(
             lambda: protocol, local_addr=("0.0.0.0", 0),
-            family=socket.AF_INET, allow_broadcast=True), timeout=timeout)
+            family=socket.AF_INET, allow_broadcast=True), timeout=max(0, deadline - loop.time()))
         await asyncio.sleep(max(0, deadline - loop.time()))
     except asyncio.CancelledError:
         raise
     except (OSError, TimeoutError, RuntimeError):
-        raise LanReadError("network_error", stage="discovery", udp_datagrams_sent=protocol.sent) from None
+        raise failure("network_error") from None
     finally:
         # connection_made may run even when endpoint creation is cancelled.
         active = transport or protocol.transport
         if active is not None:
             active.close()
+        for receiver in receivers:
+            if receiver.transport is not None:
+                receiver.transport.close()
     if protocol.network_error:
-        raise LanReadError("network_error", stage="discovery", udp_datagrams_sent=protocol.sent)
+        raise failure("network_error")
     if protocol.ambiguous:
-        raise LanReadError("discovery_ambiguous", stage="discovery", udp_datagrams_sent=protocol.sent)
+        raise failure("discovery_ambiguous")
     if protocol.match is None:
         status = "invalid_discovery" if protocol.invalid_matching else "discovery_timeout"
-        raise LanReadError(status, stage="discovery", udp_datagrams_sent=protocol.sent)
+        raise failure(status)
     host, port, version = protocol.match
     return DiscoveredAppliance(host, port, identifier, version,
                                protocol.matching_responses, protocol.sent, _DISCOVERY_PROOF,
@@ -345,7 +405,9 @@ async def discover_appliance(expected_appliance_id, timeout=3):
                                protocol.protocol_subtype, protocol.model_metadata_conflict,
                                protocol.v3_trailer_relation,
                                protocol.udp_discovery_version, protocol.appliance_protocol_code,
-                               protocol.transport_metadata_conflict)
+                               protocol.transport_metadata_conflict,
+                               tuple(opened) if listen_fixed_ports else None,
+                               tuple(sorted(protocol.matching_receive_channels)) if listen_fixed_ports else None)
 
 
 def _reply_expectation(frame):

@@ -330,6 +330,68 @@ class NoNetworkAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found.safe_summary()["protocol_subtype"], 0)
                 self.assertIs(found.safe_summary()["model_metadata_conflict"], False)
 
+    async def test_fixed_receivers_are_optional_receive_only_and_share_validation(self):
+        loop = asyncio.get_running_loop()
+        frame = discovery_frame(version=3, payload_override=model_discovery_payload())
+        for reply_port in (0, 7083, 15000, None):
+            with self.subTest(reply_port=reply_port):
+                sockets = {}
+                protocols = {}
+                async def open_endpoint(factory, **kwargs):
+                    port = kwargs["local_addr"][1]
+                    self.assertEqual(kwargs["local_addr"][0], "0.0.0.0")
+                    if port == 7083 and reply_port == 15000:
+                        raise OSError("occupied")
+                    transport = sockets[port] = FakeTransport()
+                    protocol = protocols[port] = factory()
+                    protocol.connection_made(transport)
+                    if port == 0:
+                        if reply_port is not None:
+                            protocols[reply_port].datagram_received(frame, (HOST, 6445))
+                        # Unrelated appliances must not be accepted.
+                        protocol.datagram_received(discovery_frame(identifier="111"), (HOST, 6445))
+                    return transport, protocol
+                async def wait(_):
+                    return None
+                with patch.object(loop, "create_datagram_endpoint", side_effect=open_endpoint), \
+                        patch.object(lan.asyncio, "sleep", side_effect=wait):
+                    if reply_port is None:
+                        with self.assertRaises(lan.LanReadError) as ctx:
+                            await lan.discover_appliance(IDENTIFIER, listen_fixed_ports=True)
+                        summary = ctx.exception.details
+                        self.assertEqual(summary["status"], "discovery_timeout")
+                    else:
+                        found = await lan.discover_appliance(IDENTIFIER, listen_fixed_ports=True)
+                        summary = found.safe_summary()
+                        self.assertEqual(found.version, 3)
+                expected_open = [15000] if reply_port == 15000 else [7083, 15000]
+                self.assertEqual(summary["fixed_receive_ports_open"], expected_open)
+                expected_channels = [] if reply_port is None else [
+                    "ephemeral" if reply_port == 0 else str(reply_port)]
+                self.assertEqual(summary["matching_receive_channels"], expected_channels)
+                self.assertEqual(summary["udp_datagrams_sent"], 2)
+                self.assertTrue(all(sock.closed for sock in sockets.values()))
+                self.assertEqual(len(sockets[0].sent), 2)
+                self.assertTrue(all(not sockets[p].sent for p in expected_open))
+
+    async def test_fixed_receiver_cleanup_on_cancellation(self):
+        loop = asyncio.get_running_loop()
+        sockets = []
+        async def open_endpoint(factory, **kwargs):
+            transport = FakeTransport()
+            sockets.append(transport)
+            protocol = factory()
+            protocol.connection_made(transport)
+            if kwargs["local_addr"][1] == 15000:
+                raise asyncio.CancelledError
+            return transport, protocol
+        with patch.object(loop, "create_datagram_endpoint", side_effect=open_endpoint):
+            with self.assertRaises(asyncio.CancelledError):
+                await lan.discover_appliance(IDENTIFIER, listen_fixed_ports=True)
+        self.assertEqual(len(sockets), 2)
+        self.assertTrue(all(sock.closed for sock in sockets))
+        self.assertTrue(all(not sock.sent for sock in sockets))
+
     async def test_extended_discovery_reports_versions_and_conflicts_only(self):
         name = b"net_ac_test"
         base = 41 + len(name)
