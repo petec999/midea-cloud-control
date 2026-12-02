@@ -1,0 +1,61 @@
+name: SmartHome 114011 linked error dictionary
+on:
+  push:
+    paths:
+      - '.github/workflows/smarthome-114011-dictionary.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.ai.overseas?versionCode=321005' -o /tmp/smarthome.xapk
+          echo '6fdc7ce5659713a569665e5a90658887edc3e9a9049da7d9cdb85ad91a82c6aa  /tmp/smarthome.xapk' | sha256sum -c
+      - name: Resolve the description and troubleshooting references
+        run: |
+          python - <<'PY'
+          import json,re,zipfile,io
+          with zipfile.ZipFile('/tmp/smarthome.xapk') as package:
+              apk=package.read('com.midea.ai.overseas.apk')
+          forbidden=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          relevant=re.compile(r'error|fault|troubleshoot|diagnos|fail|config.*(?:desc|reason|solution)|(?:desc|reason|solution).*config',re.I)
+          def safe(value,depth=0):
+              if depth>4:return '<nested>'
+              if isinstance(value,dict):
+                  return {str(k)[:80]:safe(v,depth+1) for k,v in list(value.items())[:25] if not forbidden.search(str(k))}
+              if isinstance(value,list):return [safe(v,depth+1) for v in value[:10]]
+              if isinstance(value,str):return re.sub(r'[A-Fa-f0-9]{32,}|https?://\S+|\S+@\S+', '<redacted>',value)[:300]
+              return value if isinstance(value,(int,float,bool)) or value is None else '<unsupported>'
+          def walk(value,path,filename,depth=0):
+              if depth>12:return
+              if isinstance(value,dict):
+                  for k,v in value.items():
+                      if str(k) in {'7','14','12'}:
+                          print('DICTIONARY CANDIDATE',filename,json.dumps(path+[str(k)],ensure_ascii=False),json.dumps(safe(v),ensure_ascii=False))
+                  for k,v in value.items():
+                      if any(str(i) in {'id','index','code','no','num'} and not isinstance(j,(list,dict,bool)) and str(j) in {'7','14','12'} for i,j in v.items()) if isinstance(v,dict) else False:
+                          print('INDEXED RECORD',filename,json.dumps(path+[str(k)]),json.dumps(safe(v),ensure_ascii=False))
+                      if isinstance(v,(dict,list)):walk(v,path+[str(k)],filename,depth+1)
+              elif isinstance(value,list):
+                  if len(value)>=15 and len(value)<=100:
+                      for i in (6,7,11,12,13,14):
+                          print('ARRAY CANDIDATE',filename,json.dumps(path+[str(i)]),json.dumps(safe(value[i]),ensure_ascii=False))
+                  for i,v in enumerate(value):
+                      if isinstance(v,(dict,list)):walk(v,path+[str(i)],filename,depth+1)
+          with zipfile.ZipFile(io.BytesIO(apk)) as app:
+              record=json.loads(app.read('assets/error_conf_list.json'))['114011']
+              if str(record.get('desc'))!='7' or str(record.get('list'))!='14,12':raise SystemExit('Unexpected reference')
+              names=[n for n in app.namelist() if n.startswith(('assets/','res/')) and relevant.search(n) and not n.endswith('/')]
+              print('RELATED RESOURCE NAMES',json.dumps(names[:200],ensure_ascii=False))
+              for n in names:
+                  if n=='assets/error_conf_list.json' or not n.endswith('.json') or app.getinfo(n).file_size>2*1024**2:continue
+                  try:obj=json.loads(app.read(n))
+                  except (ValueError,UnicodeError):continue
+                  print('DICTIONARY SHAPE',n,type(obj).__name__,len(obj) if isinstance(obj,(dict,list)) else None)
+                  walk(obj,[],n)
+          print('LINKED DICTIONARY AUDIT COMPLETE')
+          PY
