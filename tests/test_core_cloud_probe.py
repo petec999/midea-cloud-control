@@ -209,9 +209,24 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['lan_discovery']['protocol_model_code'], '00000Q1A')
         self.assertEqual(report['lan_discovery']['protocol_subtype'], 0)
         self.assertIs(report['lan_discovery']['model_metadata_conflict'], False)
+        discovery.assert_awaited_once_with('987654321', timeout=3, listen_fixed_ports=True)
         factory.assert_not_called()
         self.client.get_lan_credentials.assert_not_awaited()
         lan.send_read.assert_not_awaited()
+
+    def test_discovery_receive_channel_report_is_strictly_allowlisted(self):
+        for source, expected in (
+            ({"fixed_receive_ports_open": [7083, 15000], "matching_receive_channels": ["15000"]},
+             {"fixed_receive_ports_open": [7083, 15000], "matching_receive_channels": ["15000"]}),
+            ({"fixed_receive_ports_open": [7083, 9999], "matching_receive_channels": ["private-address"]}, {}),
+            ({"fixed_receive_ports_open": [7083, 7083], "matching_receive_channels": ["ephemeral", "ephemeral"]}, {}),
+            ({"fixed_receive_ports_open": [[7083]], "matching_receive_channels": [True]}, {}),
+            ({"fixed_receive_ports_open": [], "matching_receive_channels": []},
+             {"fixed_receive_ports_open": [], "matching_receive_channels": []}),
+        ):
+            result = {}
+            worker.copy_discovery_channels(source, result)
+            self.assertEqual(result, expected)
 
     def test_discovery_model_metadata_rechecks_types_and_conflicts(self):
         cases = [
@@ -286,9 +301,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_read.side_effect = [response(), response()]
         error = worker.LanSetupFailed('discovery_timeout', 'discovery')
         error.details['udp_datagrams_sent'] = 2
+        error.details['fixed_receive_ports_open'] = [7083, 15000]
+        error.details['matching_receive_channels'] = []
         discovery.side_effect = error
         report, _ = await self.execute('lan_discovery', discoverer=discovery, lan_client_factory=factory)
         self.assertEqual(report['middle_status'], 'discovery_timeout')
+        self.assertEqual(report['results'][1]['fixed_receive_ports_open'], [7083, 15000])
+        self.assertEqual(report['results'][1]['matching_receive_channels'], [])
         self.assertEqual(report['comparison_observation'], 'no_decoded_reply')
         self.assertEqual(report['transport_controls']['status'], 'controls_passed')
         self.assertFalse(report['transport_controls']['validates_lan_reads'])

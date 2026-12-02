@@ -174,6 +174,19 @@ def auth_failed(result):
             or result.get("status") in ("missing_lan_credentials", "lan_authentication_failed", "client_closed"))
 
 
+def copy_discovery_channels(source, destination):
+    # Only public, fixed listener labels; no dynamic ports, IPs or packet data.
+    for key, allowed, kind in (
+        ("fixed_receive_ports_open", (7083, 15000), int),
+        ("matching_receive_channels", ("ephemeral", "7083", "15000"), str),
+    ):
+        values = source.get(key)
+        if (type(values) is list and len(values) <= len(allowed)
+                and all(type(value) is kind and value in allowed for value in values)
+                and len(set(values)) == len(values)):
+            destination[key] = sorted(values)
+
+
 def safe_lan_error(exc, stage, helpers):
     result = helpers.safe_error(exc, stage)
     details = getattr(exc, "details", {})
@@ -185,6 +198,7 @@ def safe_lan_error(exc, stage, helpers):
         count = details.get("udp_datagrams_sent")
         if type(count) is int and 0 <= count <= 2:
             result["udp_datagrams_sent"] = count
+        copy_discovery_channels(details, result)
     return result
 
 
@@ -221,6 +235,7 @@ def safe_discovery_summary(discovered):
                 value = data.get(key)
                 if type(value) is int and 0 <= value <= 255:
                     result[key] = value
+    copy_discovery_channels(data, result)
     return result
 
 
@@ -464,8 +479,10 @@ async def run(mode, *, config_dir=CONFIG_DIR, client_factory=None, helpers=None,
 
             async def discover_selected():
                 try:
+                    options = {"listen_fixed_ports": True} if mode == "lan_discovery" else {}
                     found = await asyncio.wait_for(
-                        discoverer(identifier, timeout=DISCOVERY_SECONDS), DISCOVERY_SECONDS + 0.5)
+                        discoverer(identifier, timeout=DISCOVERY_SECONDS, **options),
+                        DISCOVERY_SECONDS + 0.5)
                 except BaseException as exc:
                     details = getattr(exc, "details", {})
                     count = details.get("udp_datagrams_sent") if isinstance(details, dict) else None

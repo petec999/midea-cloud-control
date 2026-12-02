@@ -9,3 +9,9 @@
 
 ## Proposed read-only diagnostic
 Extend only the selected, validated legacy discovery response with two bounded nonunique protocol numbers and a conflict flag. Preserve the existing two-datagram budget, current model/subtype extraction, credentials and read allowlist. Do not select a new transport automatically, retain raw UDP IDs or expose serial, MAC, random code or payload. A reported value >=4 warrants transport research, not a TLS connection or authentication attempt. No live device requests, configuration change or measured compressor data resulted from this patch. Tests are synthetic until the updated worker is deployed and run.
+
+## Receive-side differential diagnostic (2026-12-02)
+
+A live HA `lan_discovery` run returned discovery_timeout with two outbound UDP datagrams, while both surrounding cloud C0 reads succeeded. No LAN authentication or LAN AC query occurred. The deployed worker revision could not be established from that output.
+
+Upstream [midea-lan PR 222](https://github.com/wuwentao/midea-lan/commit/ff20599d9d85524a073484a6895cd5ec1e04d283) documents the official Meiju, TSmartLife and IoLIFE app scanners listening on fixed UDP receive ports 7083 and 15000 in addition to the ephemeral send socket. The source change adds receive-only listeners; it does not add another request or demonstrate Q18 support. We mirror that distinction only in the existing discovery-only diagnostic. The same two discovery broadcasts, selected-ID checks and three-second shared deadline remain. Occupied fixed ports are skipped without sharing the socket. All sockets close on cancellation. LAN authentication modes retain their previous discovery behavior. New bounded report fields show opened fixed ports and validated matching receive channels, even on timeout. No addresses, raw frames, or other appliances are retained. The change needs a deployed worker and real observation to establish whether Airwell uses either additional port.
