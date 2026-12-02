@@ -1,0 +1,86 @@
+name: NetHome discovery protocol code consumer audit
+on:
+  push:
+    paths:
+      - '.github/workflows/nethome-discovery-code.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify archived package
+        run: |
+          curl -fL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.midea.aircondition?versionCode=20241204' -o /tmp/nethome.xapk
+          sha1sum /tmp/nethome.xapk
+          hash=$(sha1sum /tmp/nethome.xapk | cut -d' ' -f1)
+          case "$hash" in
+            ae6e76ac4ed5cfec68d1a5f83dcc01078165feb5|13c7853b30819947a6a5e750bed8e77c43688c36) ;;
+            *) echo "Unexpected archive hash; stopping"; exit 1 ;;
+          esac
+      - name: Decompile verified archive offline
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.3/jadx-1.5.3.zip -o /tmp/jadx.zip
+          echo '8280f3799c0273fe797a2bcd90258c943e451fd195f13d05400de5e6451d15ec  /tmp/jadx.zip' | sha256sum -c
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-tool
+          unzip -p /tmp/nethome.xapk com.midea.aircondition.apk > /tmp/nethome.apk
+          # Never execute the APK. Decompile code offline; do not upload source.
+          bash /tmp/jadx-tool/bin/jadx --no-res -j 4 -d /tmp/nethome-src /tmp/nethome.apk >/tmp/jadx-log 2>&1 || true
+          test -d /tmp/nethome-src/sources
+      - name: Trace discovery protocol-code semantics
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          sdk=root/'com/midea/iot'
+          # Only named public protocol metadata and bounded numeric comparisons.
+          # Never publish source bodies, identity data, keys, credentials, or literals.
+          ids=re.compile(r'\b(?:getProtocolCode|setProtocolCode|protocolCode|protocol_code|getUdpVersion|setUdpVersion|udpVersion|getProtocolVersion|MSDeviceScanResult)\b',re.I)
+          field=re.compile(r'\b(?:protocolCode|protocol_code|getProtocolCode|udpVersion|getUdpVersion)\b',re.I)
+          mask=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return mask.sub(lambda m: re.sub(r'[^\n]',' ',m.group()),s)
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?([A-Za-z_$][\w$]*)\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          num=r'(?:0x[0-9a-fA-F]{1,2}|[0-9]{1,3})'
+          expr=r'(?:[A-Za-z_$][\w$]*\.)*(?:getProtocolCode\s*\(\s*\)|getUdpVersion\s*\(\s*\)|protocolCode|protocol_code|udpVersion)'
+          comp=re.compile(r'('+expr+r')\s*(==|!=|>=|<=|>|<|&)\s*('+num+r')|('+num+r')\s*(==|!=|>=|<=|>|<|&)\s*('+expr+r')')
+          calls=re.compile(r'\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(')
+          interesting=re.compile(r'(?:protocol|udp|discover|scan|tcp|tls|lan|local|broadcast|transport|version|connect|mode|type)',re.I)
+          sensitive=re.compile(r'(?:token|key|auth|secret|password|credential|serial|mac|account|email)',re.I)
+          count=0; consumers=0; comparisons=0; matched_classes=0
+          for p in sorted(sdk.rglob('*.java')):
+              raw=p.read_text(errors='replace');code=clean(raw)
+              if not ids.search(code):continue
+              matched_classes+=1
+              print('PROTOCOL CLASS',p.relative_to(root))
+              for m in decl.finditer(code):
+                  name=m.group(1)
+                  if name in ('if','for','while','switch','catch','try','synchronized'):continue
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if not depth:break
+                  if depth:continue
+                  method=code[start:end]
+                  found=list(dict.fromkeys(x.group() for x in field.finditer(method)))
+                  if not found:continue
+                  count+=1
+                  if name not in ('getProtocolCode','setProtocolCode','getUdpVersion','setUdpVersion','toString','parseDataBytes'):
+                      consumers+=1
+                  if not sensitive.search(name):print(' METHOD',name,'fields',','.join(found))
+                  for match in comp.finditer(method):
+                      comparisons+=1
+                      print('  NUMERIC COMPARISON',re.sub(r'\s+','',match.group()))
+                  for x in re.finditer(r'\bswitch\s*\(\s*('+expr+r')\s*\)',method):
+                      print('  SWITCH',re.sub(r'\s+','',x.group(1)))
+                  matched=list(dict.fromkeys(x for x in calls.findall(method) if interesting.search(x) and not sensitive.search(x)))
+                  if matched:print('  RELATED CALLS',','.join(matched[:30]))
+              if p.stem=='MSDeviceScanResult':
+                  print(' SCAN RESULT CLASS PRESENT')
+          print('SUMMARY', 'classes',matched_classes,'methods',count,'possible_consumers',consumers,'comparisons',comparisons)
+          print('PROTOCOL CODE AUDIT COMPLETE')
+          PY
