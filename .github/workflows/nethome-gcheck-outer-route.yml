@@ -116,3 +116,134 @@ jobs:
               for p in sorted(paths)[:12]:print(' ',p)
           print('Resolved outer route candidates:',sum(1 for r in hits if 'app2base' in r or '/mas/' in r))
           PY
+      - name: Trace f6 request builder
+        run: |
+          python - <<'PY'
+          import pathlib,re,zipfile,struct,collections
+          root=pathlib.Path('/tmp/nethome-src/sources')
+          pkg=root/'com/midea/iot/sdk'
+          ident=r'[A-Za-z_$][\w$]*'
+          qname=ident+r'(?:\.'+ident+r')*'
+          blocked=re.compile(r'password|secret|credential|cookie|signature|token|key|auth|email|phone',re.I)
+          scrub=re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+          def clean(s):return scrub.sub(lambda m:re.sub(r'[^\n]',' ',m.group()),s)
+          def safe(s):return s if not blocked.search(s) else '<redacted-symbol>'
+          def uniq(a):return list(dict.fromkeys(a))
+          # Limit literal output to path-shaped public API identifiers; never log source bodies or secrets.
+          path_re=re.compile(r'^/?(?:[A-Za-z0-9_-]+/){1,9}[A-Za-z0-9_-]+/?$')
+          interesting=re.compile(r'app2base|baseServer|base/server|transmit|proxy|gcheck|data/send|data/transfer',re.I)
+          host_re=re.compile(r'https?://[A-Za-z0-9.-]+\.(?:appsmb\.com|midea\.com|midea\.cn|midea\.com\.cn)(?::[0-9]{2,5})?')
+          fields={'serviceUrl','param','params','data','applianceId','appId','userId','lang','groupId','alias','method','body','serverType'}
+          def lit(v):
+              if blocked.search(v):return None
+              if path_re.fullmatch(v) and interesting.search(v):return 'PATH '+v
+              if host_re.fullmatch(v):return 'HOST '+v
+              if v in fields:return 'FIELD '+v
+              if v in ('GET','POST','/',''):return 'LITERAL '+repr(v)
+              return None
+          def shape(a):
+              a=a.strip()
+              if not a:return '<empty>'
+              if blocked.search(a):return '<redacted>'
+              if a.startswith('"') and a.endswith('"'):return lit(a[1:-1]) or '<string>'
+              if re.fullmatch(qname,a):return 'symbol:'+a
+              if re.fullmatch(r'[0-9]{1,3}',a):return 'number:'+a
+              if a in ('null','true','false'):return a
+              m=re.match(r'(?:new\s+)?('+qname+r')\s*\(',a)
+              return 'call:'+safe(m.group(1)) if m else '<expression>'
+          def args(s,start):
+              pos=start;depth=0;quote=None;esc=False;out=[]
+              for i in range(start,len(s)):
+                  c=s[i]
+                  if quote:
+                      if esc:esc=False
+                      elif c=='\\':esc=True
+                      elif c==quote:quote=None
+                      continue
+                  if c in ('"',"'"):quote=c
+                  elif c in '([{':depth+=1
+                  elif c==')' and depth==0:return out+[s[pos:i]]
+                  elif c in ')]}':depth-=1
+                  elif c==',' and depth==0:out.append(s[pos:i]);pos=i+1
+              return []
+          decl=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|synthetic|native)\s+)*(?:[\w.$<>,?\[\] ]+?\s+)?('+ident+r')\s*\(([^{};]*?)\)\s*(?:throws\s+[\w.$,\s]+)?\s*\{')
+          call=re.compile(r'\b('+qname+r')\s*\(')
+          field=re.compile(r'(?m)^[ \t]*(?:(?:public|private|protected|static|final|volatile|transient)\s+)+([\w.$<>,? \[\]]+?)\s+('+ident+r')\s*(?:;|=)')
+          def blocks(raw):
+              code=clean(raw)
+              for m in decl.finditer(code):
+                  name=m.group(1)
+                  if name in {'if','for','while','catch','switch','try','else'}:continue
+                  start=m.end();depth=1;end=start
+                  for end in range(start,len(code)):
+                      if code[end]=='{':depth+=1
+                      elif code[end]=='}':
+                          depth-=1
+                          if depth==0:break
+                  if not depth:yield name,m.group(2),raw[start:end],code[start:end]
+          # Start at the actual async task; include all f6-related assignments and
+          # calls rather than selecting n3's error conversion calls.
+          t=pkg/'t3.java'
+          f=pkg/'f6.java'
+          if not t.is_file() or not f.is_file():raise SystemExit('Missing t3/f6 SDK class')
+          core=[t,f]
+          src=f.read_text(errors='replace');code=clean(src)
+          # Resolve explicit superclasses, member types and static helper references
+          # within the same obfuscated SDK package. Keep the traversal bounded.
+          deps=set(re.findall(r'\b(?:extends|implements|new)\s+('+ident+r')',code))
+          deps.update(x for x,_ in field.findall(code) if re.fullmatch(ident,x))
+          deps.update(re.findall(r'\b([a-z][a-z0-9]{0,5})\s*\.\s*'+ident+r'\s*\(',code))
+          for name in sorted(deps)[:35]:
+              p=pkg/(name+'.java')
+              if p.is_file() and p not in core:core.append(p)
+          print('F6 selected SDK classes:',len(core))
+          for p in core:
+              raw=p.read_text(errors='replace');code=clean(raw)
+              print('F6 CLASS',p.relative_to(root))
+              for v in uniq(re.findall(r'"([^"\n]{1,180})"',raw)):
+                  hit=lit(v)
+                  if hit and hit.startswith(('PATH ','HOST ')):print(' ',hit)
+              for typ,name in field.findall(code)[:35]:
+                  if not blocked.search(typ+name):print(' MEMBER',typ.strip(),name)
+              for name,params,body,b in blocks(raw):
+                  if blocked.search(name):continue
+                  if p==t and not re.search(r'\bf6\b|\bf6Var\w*|sendDataToBaseServer',b):continue
+                  if p not in (t,f) and not re.search(r'\bf6\b|app2base|transmit|baseServer|http|request|execute|response|retrofit|okhttp',body,re.I):continue
+                  print(' METHOD',name,'parameter count',len([x for x in params.split(',') if x.strip()]))
+                  # Capture typed local declarations and aliasing only, not values.
+                  for x,y,z in uniq(re.findall(r'\b('+qname+r')\s+('+ident+r')\s*=\s*(?:new\s+)?('+qname+r')\s*\(',b))[:25]:
+                      if not blocked.search(x+y+z):print('  local type:',x,y,'<-',z)
+                  seen=set()
+                  for cm in call.finditer(b):
+                      c=cm.group(1)
+                      if c in {'if','for','while','switch','catch','new','return','throw','super'} or blocked.search(c):continue
+                      entry=c+'('+', '.join(shape(x) for x in args(body,cm.end())[:10])+')'
+                      if entry not in seen:print('  call:',entry);seen.add(entry)
+                      if len(seen)>=70:break
+          # Independent raw DEX string-table inventory catches routes that JADX
+          # fails to render. Use only short path-shaped strings, no raw strings.
+          with zipfile.ZipFile('/tmp/nethome.apk') as apk:
+              for name in apk.namelist():
+                  if not re.fullmatch(r'classes\d*\.dex',name):continue
+                  data=apk.read(name)
+                  if not data.startswith(b'dex\n') or len(data)<112:continue
+                  count,off=struct.unpack_from('<II',data,56)
+                  if off+count*4>len(data):continue
+                  hits=set()
+                  for i in range(count):
+                      pos=struct.unpack_from('<I',data,off+i*4)[0]
+                      if pos>=len(data):continue
+                      # Skip ULEB128 UTF-16 length prefix.
+                      for _ in range(5):
+                          if pos>=len(data):break
+                          c=data[pos];pos+=1
+                          if c<128:break
+                      end=data.find(b'\0',pos,min(len(data),pos+240))
+                      if end<0:continue
+                      try:v=data[pos:end].decode('ascii')
+                      except UnicodeError:continue
+                      h=lit(v)
+                      if h and h.startswith(('PATH ','HOST ')):hits.add(h)
+                  print('DEX PUBLIC ROUTES',name,len(hits))
+                  for h in sorted(hits)[:100]:print(' ',h)
+          PY
