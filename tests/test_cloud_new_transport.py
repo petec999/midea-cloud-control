@@ -932,6 +932,40 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outgoing[9:12], b"\x03\x41\x81")
         client._api_request.assert_awaited_once()
 
+    async def test_relay_profiles_change_only_one_outer_option_and_remain_read_only(self):
+        for variant, group, full, wait in (
+            ("state_full_relay", False, "true", None),
+            ("group1_full_relay", True, "true", None),
+            ("state_wait_relay", False, "false", "true"),
+            ("group1_wait_relay", True, "false", "true"),
+        ):
+            with self.subTest(variant=variant):
+                client = self.make_client()
+                reply = group_frame() if group else state_frame()
+                client._api_request = AsyncMock(return_value=encrypted_reply(envelope(reply)))
+                original = ac.GetGroupDataCommand(1) if group else ac.GetStateCommand()
+                command = transport.RelayReadCommand(variant)
+                await client.send_read("123", original)
+                result = await client.send_read("123", command)
+                self.assertIs(type(result), ac.Group1Response if group else ac.StateResponse)
+                before, after = [call.args[1] for call in client._api_request.await_args_list]
+                self.assertEqual(after["isFull"], full)
+                self.assertEqual(after.get("waitResp"), wait)
+                for key in ("applianceId", "funId", "timestamp"):
+                    self.assertEqual(before[key], after[key])
+                frames = [transport._unwrap_m0(transport._parse_signed_csv(
+                    transport._decrypt_text(data["order"], KEY, IV))) for data in (before, after)]
+                self.assertEqual(frames[0][:11], frames[1][:11])
+                # Message counter/CRC may vary; both frames use the same read family.
+                self.assertEqual(frames[0][10:14], frames[1][10:14])
+                self.assertEqual(len(frames[0]), len(frames[1]))
+                with self.assertRaises(transport.NewCloudError):
+                    transport.read_command_frame(command)
+                object.__setattr__(command, "variant", "unapproved")
+                with self.assertRaises(transport.NewCloudError):
+                    await client.send_read("123", command)
+                self.assertEqual(client._api_request.await_count, 2)
+
     async def test_group_one_uses_real_decoder(self):
         client = self.make_client()
         client._api_request = AsyncMock(return_value=encrypted_reply(envelope(group_frame())))

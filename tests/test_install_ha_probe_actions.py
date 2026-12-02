@@ -107,6 +107,7 @@ class InstallerTests(unittest.TestCase):
             'state_uart', 'group1_homekit', 'group4_uart', 'group4_iobroker',
             'group4_nodered', 'capabilities_nodered',
             'group0_compact', 'group3_compact', 'humidity_b1', 'louver_vertical_b1',
+            'state_full_relay', 'group1_full_relay', 'state_wait_relay', 'group1_wait_relay',
         })
 
     def test_exact_legacy_blocks_upgrade_in_supported_locations(self):
@@ -150,13 +151,14 @@ class InstallerTests(unittest.TestCase):
     def test_existing_install_upgrade_updates_manifest_and_rolls_back_failed_reload(self):
         for old_schema, fail_reload in ((1, False), (1, True), (2, False), (2, True),
                                        (3, False), (3, True), (4, False), (4, True),
-                                       (5, False), (5, True)):
+                                       (5, False), (5, True), (6, False), (6, True)):
             with self.subTest(old_schema=old_schema, fail_reload=fail_reload), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
                 main = base / 'configuration.yaml'
                 old_config = '# keep original\n' + installer.render_block(
                     root=True, legacy=old_schema == 1, pr7=old_schema == 2,
-                    pr8=old_schema == 3, pr9=old_schema == 4, pr11=old_schema == 5)
+                    pr8=old_schema == 3, pr9=old_schema == 4, pr11=old_schema == 5,
+                    schema6=old_schema == 6)
                 main.write_text(old_config)
                 directory = base / 'midea-diagnostics' / 'core-actions'
                 directory.mkdir(parents=True, mode=0o700)
@@ -198,7 +200,7 @@ class InstallerTests(unittest.TestCase):
                 else:
                     updated = json.loads((directory / installer.MANIFEST).read_bytes())
                     self.assertEqual(updated['revision'], 'b' * 40)
-                    self.assertEqual(updated['action_schema_version'], 6)
+                    self.assertEqual(updated['action_schema_version'], 7)
                     self.assertEqual(updated['commands'], list(installer.COMMANDS))
                     self.assertEqual(updated['compare_variants'], list(installer.COMPARE_VARIANTS))
                     self.assertEqual(main.read_text(), '# keep original\n' + installer.render_block(root=True))
