@@ -1,0 +1,156 @@
+name: AirHome provider runtime state model audit
+on:
+  push:
+    paths:
+      - '.github/workflows/airhome-runtime-state.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch and verify the publicly distributed AirHome package
+        run: |
+          set -eu
+          curl -fsSL --retry 2 --max-time 180 'https://d.apkpure.net/b/XAPK/com.airwell.airhome?versionCode=2060102' -o /tmp/airhome.xapk
+          case "$(sha1sum /tmp/airhome.xapk | cut -d' ' -f1)" in
+            b536505718a0ac7545afa7cba6c6202d327fbbed|bebaa7feae567c733c020df94ea9df127ac93aad) ;;
+            *) echo "Unexpected AirHome archive hash; stop"; exit 1 ;;
+          esac
+          unzip -p /tmp/airhome.xapk com.airwell.airhome.apk > /tmp/airhome.apk
+      - name: Prepare pinned open source Hermes parser
+        run: |
+          set -eu
+          git init -q /tmp/hermes-dec
+          git -C /tmp/hermes-dec fetch -q --depth=1 https://github.com/P1sec/hermes-dec.git 2e796663e1fedb93dca51060797ebf3327b3fedb
+          git -C /tmp/hermes-dec checkout -q --detach FETCH_HEAD
+          test "$(git -C /tmp/hermes-dec rev-parse HEAD)" = 2e796663e1fedb93dca51060797ebf3327b3fedb
+      - name: Classify ordinary equipment state reads and provider associations
+        run: |
+          PYTHONPATH=/tmp/hermes-dec/src python - <<'PY'
+          import collections,contextlib,io,json,re,struct,unicodedata,zipfile
+          from urllib.parse import urlsplit
+          from hermes_dec.parsers.hbc_file_parser import HBCReader
+          from hermes_dec.parsers.hbc_bytecode_parser import parse_hbc_bytecode
+          from hermes_dec.parsers.hbc_opcodes.def_classes import OperandMeaning
+          from hermes_dec.parsers.serialized_literal_parser import unpack_slp_array,TagType
+
+          # Only ordinary data-read interfaces, fixed public field names and
+          # aggregate structural metadata. No credentials, source bodies, raw URLs,
+          # device identifiers or live account/network operations.
+          def norm(s):
+              return ''.join(c for c in unicodedata.normalize('NFKD',s.casefold()) if c.isascii() and c.isalnum())
+          categories={
+              'midea':{'midea','msmart','mideamodule','mideadevice','nethome','nethomeplus'},
+              'airwell':{'airwell','airhome','pairingairwell','pairingairwellmodule'},
+              'gree':{'gree','greemodule','greedevice'},
+              'other_provider':{'netatmo','apsystems','tuya','shelly'},
+              'hdh':{'hdh','hdhc','awhdh012n91','00000q18'},
+              'equipment':{'device','devices','equipment','equipments','equipement','equipements','appliance','appliances','product','products','unit','units','devicetype','devicemodel','equipmenttype','equipmentmodel','deviceinfo','equipmentinfo'},
+              'runtime_state':{'state','states','status','currentstate','devicestate','equipmentstate','appliancestate','devicestatus','equipmentstatus','deviceproperties','equipmentproperties','devicedata','equipmentdata','currentvalue','currentvalues','lastvalue','lastvalues','lastupdate','updatedat','online'},
+              'dynamic_properties':{'property','properties','attribute','attributes','datapoint','datapoints','parameter','parameters','capability','capabilities','field','fields','values','sensors','sensor','measure','measures','measurement','measurements','telemetry'},
+              'climate_state':{'temperature','indoortemperature','outdoortemperature','targettemperature','currenttemperature','setpoint','heating','cooling','hvac','fanspeed','compressor','defrost','compressorfrequency','compressorcurrent','compressorpower'},
+              'energy':{'power','energy','consumption','consommation','energyconsumption','powerconsumption','energyusage','electricity','kwh','instantaneouspower','realtimepower'},
+              'network_read':{'get','getrequest','query','querykey','queryfn','usequery','fetch','fetchdata','request','response','http','axios','url','baseurl','json','params'},
+              'events':{'subscribe','subscription','listener','listeners','addlistener','removelistener','onmessage','ondata','onchange','nativemodules','nativeeventemitter'},
+              'chart':{'chart','charts','series','dataset','datasets','labels','points','point','axis','axes','legend','plot','svg','tooltip','ticks','scale','domain','range'},
+              'localization':{'translation','translations','locale','locales','i18n','language','languages','message','messages','label','title','description'},
+          }
+          read_names=set()
+          for verb in ('get','read','list','fetch','retrieve','load','query','refresh','find'):
+              for noun in ('device','devices','equipment','equipments','equipement','equipements','appliance','appliances','product','products','devicelist','equipmentlist','deviceinfo','equipmentinfo','devicestate','equipmentstate','devicestatus','equipmentstatus','devicedata','equipmentdata','deviceproperties','equipmentproperties','deviceattributes','equipmentattributes','devicevalues','equipmentvalues','devicecapabilities','equipmentcapabilities','state','status','data','properties','attributes','values','datapoints','measurements','telemetry','energy','consumption','history','deviceconsumption','equipmentconsumption'):
+                  read_names.add(verb+noun)
+                  if noun in ('devices','equipments','equipements','appliances'):read_names.add(verb+'all'+noun)
+          categories['read_method']=read_names
+          def classify(s):
+              if not isinstance(s,str):return set(),None
+              n=norm(s) if len(s)<=120 else ''
+              cats={k for k,v in categories.items() if n in v}
+              if (s.startswith('/') or s.startswith('https://')) and re.search(r'(?i)(?:^|[/._-])(?:devices?|equipments?|equipements?|appliances?|properties|attributes|status|telemetry|measurements|consumption|energy|history)(?:[/._-]|$)',s):cats.add('read_route_shape')
+              # No origin is printed; classify only infrastructure type.
+              if s.startswith('https://') and len(s)<=1024:
+                  try:
+                      host=(urlsplit(s).hostname or '').lower()
+                      if host:
+                          if any(x in host for x in ('airwell','airhome','beapp')):cats.add('vendor_airhome_origin')
+                          elif any(x in host for x in ('midea','appsmb')):cats.add('vendor_midea_origin')
+                          elif 'netatmo' in host:cats.add('vendor_other_origin')
+                          elif 'amazonaws.com' in host:cats.add('aws_origin')
+                          elif any(x in host for x in ('firebase','googleapis.com','appspot.com')):cats.add('google_origin')
+                          elif any(x in host for x in ('azurewebsites.net','azure-api.net')):cats.add('azure_origin')
+                          else:cats.add('other_https_origin')
+                  except ValueError:pass
+              public=n if n in read_names or n in categories['runtime_state'] or n in categories['dynamic_properties'] else None
+              return cats,public
+          with zipfile.ZipFile('/tmp/airhome.apk') as z:
+              files=[i for i in z.infolist() if i.filename.endswith('.bundle') and i.file_size<=40*1024**2]
+              if len(files)!=1:raise SystemExit('Unexpected bundle inventory')
+              raw=z.read(files[0])
+          if len(raw)<12 or raw[:8]!=bytes.fromhex('c61fbc03c103191f') or struct.unpack_from('<I',raw,8)[0]!=96:raise SystemExit('Unsupported bundle format')
+          with open('/dev/null','w') as sink:
+              with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                  r=HBCReader();r.read_whole_file(io.BytesIO(raw))
+          tagmap={};public={}
+          for i,s in enumerate(r.strings):
+              tags,name=classify(s)
+              if tags:tagmap[i]=tags
+              if name:public[i]=name
+          print('STRING_CATEGORY_COUNTS',dict(collections.Counter(t for tags in tagmap.values() for t in tags)))
+          string_types={TagType.LongStringTag,TagType.ShortStringTag,TagType.ByteStringTag}
+          def lit(buf,off,count):
+              if not 0<=off<=len(buf) or not 0<=count<=65535:raise ValueError('literal bounds')
+              out=unpack_slp_array(buf[off:],count,96).items
+              if len(out)!=count:raise ValueError('literal count mismatch')
+              return out
+          providers={'midea','airwell','gree','other_provider','hdh'}
+          state={'runtime_state','dynamic_properties','climate_state','energy'}
+          refs={};methods={};property_keys={};children=collections.defaultdict(set);parents=collections.defaultdict(set)
+          errors=collections.Counter();coverage=collections.Counter()
+          for fid,header in enumerate(r.function_headers):
+              c=collections.Counter();names=collections.Counter();keys=collections.Counter()
+              try:
+                  for ins in parse_hbc_bytecode(header,r):
+                      for n,operand in enumerate(ins.inst.operands,1):
+                          val=getattr(ins,'arg'+str(n))
+                          if operand.operand_meaning==OperandMeaning.string_id:
+                              tags=tagmap.get(val,())
+                              c.update(tags)
+                              if val in public and ins.inst.name.startswith(('GetById','TryGetById','PutById','PutNewOwnById')):
+                                  names[public[val]]+=1
+                          elif operand.operand_meaning==OperandMeaning.function_id and 0<=val<len(r.function_headers):
+                              children[fid].add(val);parents[val].add(fid)
+                      if ins.inst.name in ('NewObjectWithBuffer','NewObjectWithBufferLong'):
+                          coverage['object_operands']+=1
+                          try:
+                              for k in lit(r.object_keys,ins.arg4,ins.arg3):
+                                  if k.tag_type in string_types:keys.update(tagmap.get(k.value,()))
+                              coverage['objects_decoded']+=1
+                          except Exception as exc:errors['literal:'+type(exc).__name__]+=1
+              except Exception as exc:errors['function:'+type(exc).__name__]+=1
+              if c:refs[fid]=c
+              if names:methods[fid]=names
+              if keys:property_keys[fid]=keys
+          print('DECODE_COVERAGE',dict(coverage),'ERRORS',dict(errors),'FUNCTION_COUNT',len(r.function_headers))
+          candidate=[]
+          for fid,c in refs.items():
+              if not (set(c)&providers or c.get('read_route_shape') or c.get('read_method')):continue
+              scope={fid}|children[fid]
+              for p in parents[fid]:
+                  if len(children[p])<=120:scope|={p}|children[p]
+              scope_counts=collections.Counter();scope_keys=collections.Counter();scope_names=collections.Counter()
+              for other in scope:
+                  scope_counts.update(refs.get(other,{}));scope_keys.update(property_keys.get(other,{}));scope_names.update(methods.get(other,{}))
+              provider=bool(set(scope_counts)&providers)
+              runtime=bool(set(scope_counts)&state or set(scope_keys)&state)
+              read=bool(scope_counts.get('read_method') or scope_counts.get('read_route_shape'))
+              if not (provider and runtime and read):continue
+              score=8*int(bool(set(c)&providers))+5*int(bool(c.get('read_method') or c.get('read_route_shape')))+3*int(bool(set(c)&state))+int(bool(scope_counts.get('network_read')))
+              candidate.append((score,fid,scope_counts,scope_keys,scope_names,len(scope)))
+          print('PROVIDER_STATE_READ_CANDIDATE_COUNT',len(candidate))
+          for score,fid,scope,keys,names,size in sorted(candidate,key=lambda t:(-t[0],t[1]))[:40]:
+              print('PROVIDER_STATE_CANDIDATE',json.dumps({'function':fid,'score':score,'scope_functions':size,'direct':dict(refs[fid]),'scope_categories':dict(scope),'scope_object_key_categories':dict(keys),'recognized_read_field_names':dict(names.most_common(24))},sort_keys=True))
+          print('LIMITATION','Structural co-occurrence, not a verified server response or supported account interface. No live measurements.')
+          print('AIRHOME_RUNTIME_STATE_MODEL_COMPLETE')
+          PY
