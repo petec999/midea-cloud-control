@@ -449,3 +449,45 @@ and verify any candidate vendor CDN independently before downloading.
 No device command, new login, token request, pairing change or firmware
 modification was performed. The pending one-shot task was paused before
 this direct invocation to avoid a duplicate audit.
+
+
+### Blocked reference classification and documented legacy comparison (2026-12-03)
+
+The official [NetHome Plus app description](https://play.google.com/store/apps/details?id=com.midea.aircondition)
+states that its cloud is powered by AWS. That is a possible explanation for
+a non-Midea CDN hostname, NOT evidence that the actual returned link uses
+AWS or that arbitrary S3/CloudFront objects are trusted. Public source
+review did not establish the hostname returned by this lookup. The live
+first-generation audit reported only a combined URL-rejection status.
+
+The updated audit helper reports separate fixed categories for filename
+shape, URL scheme, host family and URL-rejection reason. It never returns
+the URL, its path, userinfo, query or fragment, or the raw filename.
+Constrained static brand-labelled DNS hints may be reported for known CDN
+families, without authorizing them. No CDN host has been added to the
+download allowlist and no HTTP URL is upgraded or fetched.
+
+The public [midea-lan MideaAirCloud downloader](https://github.com/wuwentao/midea-lan/blob/main/midealan/cloud.py)
+documents legacy luaGet as a fallback to luaGetCbc. The revised helper
+performs at most one application-level legacy lookup with explicit subtype
+0, and only after a blocked CBC download reference. It preserves the CBC
+result separately. The legacy decoder follows the public app-key ECB
+format. Requests retain the original generic model-only scope, no new
+login, no appliance frames, no secret retrieval and no pairing or
+firmware changes. The same strict HTTPS/CDN/DNS checks apply to both
+endpoints; a failure of the original metadata API does not trigger a
+legacy retry. The library's own bounded transient retries are unchanged.
+Both results remain source evidence, not physical measurements.
+
+At commit 9e6213272b73274ba960059e89ded7b99021ae29 the
+[regression workflow](https://github.com/petec999/midea-cloud-control/actions/runs/47072352876)
+completed all 321 tests, including the 13 additional classification,
+legacy fallback and installer tests. The pinned real public Lua fixture
+continues to reproduce the 110 named queries and literal C1 groups 4/5.
+The single-file upgrade checks the original installed helper and metadata
+blob hashes, makes a private backup, validates HA configuration and rolls
+back on failure. It does not replace the client, coordinator, service
+definitions or HACS integration and does not restart HA itself.
+The upgrade has not been applied to HA; the current live integration
+still uses the first-generation source audit. No additional device request
+or live Lua download has been performed in this iteration.
