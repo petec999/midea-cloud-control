@@ -15,4 +15,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install midea-local==15.2.1 msmart-ng==2026.11.1 pycryptodome aiohttp Jinja2==3.1.6
       - run: python -m compileall -q custom_components tools tests
+      - name: Fetch pinned public Q18 archive for static comparison
+        run: curl -fsS --proto '=https' --max-time 30 'https://raw.githubusercontent.com/wuwentao/midea-lua/ee9e1155f7e2b20eaf60f6f047df46123c5afb47/lua/0xAC/T_0000_AC_00000Q18_2023072401.lua' -o "$RUNNER_TEMP/q18-public-archive.lua"
       - run: python -m unittest discover -s tests -v
+        env:
+          Q18_PUBLIC_ARCHIVE: ${{ runner.temp }}/q18-public-archive.lua
