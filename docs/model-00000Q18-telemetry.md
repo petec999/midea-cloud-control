@@ -381,3 +381,50 @@ telemetry or rerun the same metadata-only action without a reason.
 A subsequent HA state read showed heat, target 26 C and error code 0.
 No device setting command, token request, pairing change, additional
 login or firmware modification was made. No actual Fr/FT measurement.
+
+
+### Bounded static source audit after the live CBC metadata result (2026-12-03)
+
+The new opt-in mode `q18_lua_source_audit` extends the proven metadata lookup
+with one bounded GET of the returned vendor definition. It uses the existing
+NetHome session only for the fixed generic Q18/0 metadata request. The file
+download uses a separate anonymous HTTPS session, no cookies, no account
+headers, no redirects and no proxy environment. The initial allowlist is
+restricted to the vendor domain families appsmb.com, smartmidea.net, midea.com
+and midea.cn. The resolver rejects nonpublic, reserved and multicast addresses.
+Unknown CDN families, insecure URLs, unexpected encodings and oversized
+responses fail closed. CBC decoding follows the public MideaAirSecurity
+implementation in [midea-lan](https://github.com/wuwentao/midea-lan/blob/main/midealan/security.py):
+the public application constant is used, not user credentials or LAN keys.
+No Lua is executed, written to disk, returned through HA or published.
+
+The static lexer ignores comments and treats quoted text separately. It checks
+legacy function structure, compares literal query names with the public
+archive, recognizes literal C1 group query selectors, and reports only
+allowlisted engineering-name candidates. File hashes and query counts are
+evidence of source identity or differences, not proof of available
+measurements. The generic manufacturer 0000 lookup remains explicitly
+not device-bound. A matching filename, a new hash, a new field name, or a
+different selector does not establish a supported Q18/0 read.
+
+The [regression run](https://github.com/petec999/midea-cloud-control/actions/runs/47070699236)
+at c81b6e9e7a66751c6edd7fb6fe41082ef8cab443 completed 308 tests successfully,
+including 12 source-audit tests and seven installer tests. Its ephemeral
+fixture was the actual immutable public Q18 Lua archive at
+[ee9e1155](https://github.com/wuwentao/midea-lua/blob/ee9e1155f7e2b20eaf60f6f047df46123c5afb47/lua/0xAC/T_0000_AC_00000Q18_2023072401.lua).
+The file matched the known Git blob, SHA-256
+0c6dd68f8b2b3ced1fcaa6a28d5562783c4d9be18f41ae1d25f3c2c7ea6e3bb5.
+The analyzer recovered 110 distinct query names, no added or missing names,
+literal groups [4,5], and engineering key candidates current_humidity,
+real_time_power and real_time_power_10 only. There was no literal group 1
+or compressor-frequency key. This verifies the analyzer against real archived
+source, not the current cloud file.
+
+The targeted installer `tools/install-q18-lua-audit.py` requires the exact
+previously installed metadata helper, modifies only unique diagnostic anchors,
+preserves unrelated local code, backs up changed files, runs a configuration
+check and rolls back on failure. It does not restart HA itself. The tested
+revision is c81b6e9e7a66751c6edd7fb6fe41082ef8cab443. No source-audit deployment
+or live file download has yet been performed; the currently installed HA
+mode returns only metadata. No appliance commands, new login, authorization
+changes, pairing changes or measured compressor Hz occurred in this step.
