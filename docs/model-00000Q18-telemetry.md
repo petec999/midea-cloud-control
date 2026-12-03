@@ -491,3 +491,51 @@ definitions or HACS integration and does not restart HA itself.
 The upgrade has not been applied to HA; the current live integration
 still uses the first-generation source audit. No additional device request
 or live Lua download has been performed in this iteration.
+
+
+### Live CBC versus legacy reference classification after upgrade (2026-12-03)
+
+After the owner applied the pinned single-file upgrade and restarted HA,
+the Jaśminowa integration was loaded and advertised q18_lua_source_audit.
+One invocation without entry_id returned the new attempts array,
+confirming the upgraded helper ran. Both the CBC and the one documented
+legacy fallback returned the following identical classifications:
+
+| Field | CBC | Legacy |
+| --- | --- | --- |
+| Download reference present | true | true |
+| Filename shape | other_lua_name | other_lua_name |
+| Filename mentions Q18 | false | false |
+| URL scheme | http | http |
+| Host family | aliyun | aliyun |
+| Rejection | non_https | non_https |
+| Protocol revision | null | null |
+
+The actual problem is now discriminated: both references were HTTP,
+not HTTPS, under the Alibaba Cloud domain family. Neither response
+provided a safe static brand-labelled host hint. The file names had a
+.lua suffix but neither identified Q18. Identical classifications do not
+prove the links or files themselves were identical. The scope was the
+generic manufacturer 0000 / model 00000Q18 / subtype 0 lookup, not a
+verified device-specific mapping. No download or decryption occurred;
+no URL, raw filename, or signed parameters were returned or published.
+
+Public source review on 2026-12-03 found no independent confirmation of
+the specific returned OSS bucket or a trusted HTTPS reference to the
+same Q18 definition. The public [midea-lan downloader](https://github.com/wuwentao/midea-lan/blob/main/midealan/cloud.py)
+and [midea_auto_cloud downloader](https://github.com/sususweet/midea_auto_cloud/blob/master/custom_components/midea_auto_cloud/core/cloud.py)
+follow returned download references but do not establish ownership of
+this particular host. The complete, non-truncated public
+[midea-lua main tree](https://api.github.com/repos/wuwentao/midea-lua/git/trees/main?recursive=1)
+still contains exactly one Q18-named source:
+lua/0xAC/T_0000_AC_00000Q18_2023072401.lua, Git blob
+bbda09b703a9b65615666f7cadb0805d120e4e9c, matching the known archive.
+No new model-specific source was located. Public reports for Q18 subtype
+8 are not evidence of supported engineering telemetry for subtype 0.
+
+Do not rewrite the HTTP URL to HTTPS, expand the allowlist to all Aliyun
+hosts, or repeat the same lookup. A future useful input would be
+independently verified vendor-issued HTTPS metadata and an actual
+model-specific mapping; absent that, this generic cloud Lua path is
+exhausted within the current constraints. No changes were made to HA or
+the appliance, no new login or token request, and no new measured Fr/FT.
