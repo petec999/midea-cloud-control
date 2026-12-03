@@ -305,3 +305,45 @@ filename/version, then privately compare its actual query and response
 branches with the archived Lua. If the cloud returns the same definition,
 close this avenue rather than resend unsupported frames. No new credentials,
 login, device command, HA change, pairing change or new Fr/FT measurement.
+
+
+### Model-only metadata path through the existing NetHome session (2026-12-03)
+
+Further inspection of [midea-lan PR #341](https://github.com/wuwentao/midea-lan/pull/341)
+shows that the upstream CLI supports a model-only protocol-definition lookup.
+Its synthetic 32-character SN-shaped key embeds the 8-character SN8 at
+positions 9–16; the remaining positions are fixed filler. The upstream tests
+verify construction of that request, not a successful live Q18/0 download.
+This is a protocol metadata lookup, never a device identity for control,
+pairing or V3 token issuance.
+
+The research branch adds `q18_lua_metadata` as an explicit, opt-in mode of
+the existing shared-session diagnostic service. It sends a bounded
+`luaGetCbc` metadata request using the already authenticated NetHome client
+and the fixed generic manufacturer 0000 / AC / Q18 / subtype 0 lookup.
+Manufacturer 0000 is the public generic file family, not a verified
+Airwell-specific manufacturer code. The returned filename is accepted only
+if it matches that model family and a valid date-shaped revision; only the
+revision, its equality to 2023072401, and presence of a download reference
+are reported. A matching filename does not prove identical content or
+device-specific compatibility. No real serial, appliance identifier, token,
+raw cloud body or download URL is returned. The mode neither follows the
+download URL nor executes Lua. It refuses DEBUG logging of the older cloud
+client, shares the existing polling lock, never logs in or requests a token,
+and does not send an appliance frame. The underlying library can still retry
+transient HTTPS failures within the operation's timeout; no new application
+retry or fallback was added.
+
+Twelve additional offline tests cover the synthetic model key, explicit
+subtype zero, returned metadata validation, secret suppression, malformed
+responses, other-cloud/session/debug rejection, absence of device requests
+and re-login, and serialization against normal polling. The full
+[regression workflow](https://github.com/petec999/midea-cloud-control/actions/runs/47060721825)
+succeeded at commit `97e74729680f5a23620a71f03f95b831cd499e67`.
+The research mode is not installed in the active HA integration. A public
+source search did not identify a confirmed live Q18/0 CBC metadata result
+or a newer Q18 Lua revision. No live lookup, device settings change,
+account change, firmware change, or new measured Hz. Do not retry via an
+unrelated account or force an update of the working integration. If the
+mode is later safely available, one metadata read is sufficient to screen
+for a changed revision; verify any actual downloaded source separately.
