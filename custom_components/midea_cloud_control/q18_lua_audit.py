@@ -200,6 +200,8 @@ class PublicResolver(ThreadedResolver):
         answers = await super().resolve(host, port, family)
         if not answers or any(
             not ipaddress.ip_address(answer["host"]).is_global
+            or ipaddress.ip_address(answer["host"]).is_multicast
+            or ipaddress.ip_address(answer["host"]).is_reserved
             for answer in answers
         ):
             raise OSError("nonpublic_vendor_dns")
