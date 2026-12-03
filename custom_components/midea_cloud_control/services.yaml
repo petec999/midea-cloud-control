@@ -4,7 +4,7 @@ diagnostic_read:
   fields:
     mode:
       name: Read mode
-      description: Choose the standard state reply or the optional group 1 response. Optional group 1 may not be supported by this appliance.
+      description: Choose a read-only diagnostic. The Q18 Lua metadata probe retrieves only the generic model definition metadata and sends no appliance frame.
       required: false
       default: state
       example: state
@@ -23,6 +23,8 @@ diagnostic_read:
               value: q18_power
             - label: Q18 humidity
               value: q18_humidity
+            - label: Q18 Lua metadata (generic model, CBC)
+              value: q18_lua_metadata
     entry_id:
       name: Integration entry ID
       description: Only needed when multiple Midea Cloud Control integration entries are loaded.
