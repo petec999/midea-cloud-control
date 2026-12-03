@@ -428,3 +428,24 @@ revision is c81b6e9e7a66751c6edd7fb6fe41082ef8cab443. No source-audit deployment
 or live file download has yet been performed; the currently installed HA
 mode returns only metadata. No appliance commands, new login, authorization
 changes, pairing changes or measured compressor Hz occurred in this step.
+
+
+### First live static source-audit attempt (2026-12-03)
+
+After the owner installed the pinned source-audit patch and restarted HA,
+the new diagnostic mode was advertised. A single authorized invocation
+returned status download_host_or_url_not_verified, download_reference_present
+true, filename_mentions_q18 false, protocol_revision null and
+same_revision_as_archive null. The generic Q18/0 metadata request therefore
+still returned a reference, but the URL validation blocked the GET. The
+status does not distinguish an unapproved host from another rejected URL
+property. The filename flag also does not distinguish a missing filename
+from a filename that does not contain Q18. The returned host, URL and
+filename are not exposed by the installed mode. No file was downloaded,
+decoded or compared; no physical measurements or device binding were
+verified. Do not broaden the CDN allowlist on this evidence alone. A
+future discriminating diagnostic could classify the rejected URL property
+and verify any candidate vendor CDN independently before downloading.
+No device command, new login, token request, pairing change or firmware
+modification was performed. The pending one-shot task was paused before
+this direct invocation to avoid a duplicate audit.
