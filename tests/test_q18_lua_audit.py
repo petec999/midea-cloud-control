@@ -100,6 +100,52 @@ class StaticTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(audit.vendor_url(url))
 
+    def test_reference_shapes_separate_rejection_from_domain(self):
+        cases = [
+            ("http://cdn.smartmidea.net/file.lua", "smartmidea.net", "non_https"),
+            ("https://midea-lua.s3.amazonaws.com/file.lua?sig=PRIVATE_TEST", "aws", "host_not_allowlisted"),
+            ("https://cdn.smartmidea.net:444/file.lua", "smartmidea.net", "unexpected_port"),
+            ("https://cdn.smartmidea.net/", "smartmidea.net", "missing_file_path"),
+            ("https://cdn.smartmidea.net/file.lua", "smartmidea.net", None),
+            ("https://127.0.0.1/file.lua", "ip_literal", "host_not_allowlisted"),
+            ("https://cdn.smartmidea.net.bad.example/file.lua", "other_dns", "host_not_allowlisted"),
+            ("https://user:PRIVATE_TEST@cdn.smartmidea.net/file.lua", "smartmidea.net", "userinfo_not_allowed"),
+        ]
+        for url, family, reason in cases:
+            with self.subTest(family=family, reason=reason):
+                result = audit.reference_shape({"url": url, "fileName": "PRIVATE_TEST.lua"})
+                self.assertEqual(result["host_family"], family)
+                self.assertEqual(result["url_rejection"], reason)
+                self.assertNotIn("PRIVATE_TEST", json.dumps(result))
+                self.assertNotIn("https://", json.dumps(result))
+                self.assertNotIn("/file.lua", json.dumps(result))
+
+    def test_filename_shapes_and_privacy(self):
+        for name, shape in ((None, "missing"), (12, "nonstring"), ("", "empty"),
+                            ("T_0000_AC_00000Q18_2023072401.lua", "q18_named_revision"),
+                            ("00000Q18-other", "q18_other_format"), ("PRIVATE.lua", "other_lua_name"),
+                            ("PRIVATE", "other_format")):
+            r = audit.reference_shape({"fileName": name})
+            self.assertEqual(r["filename_shape"], shape)
+            self.assertNotIn("PRIVATE", json.dumps(r))
+
+    def test_public_brand_hint_does_not_authorize_aws(self):
+        url = "https://midea-lua.s3.amazonaws.com/file.lua"
+        r = audit.reference_shape({"url": url})
+        # The strict hint may withhold hosts with numeric labels such as s3.
+        self.assertEqual(r["host_family"], "aws")
+        self.assertIsNone(audit.vendor_url(url))
+        r = audit.reference_shape({"url": "https://midea-files.amazonaws.com/file.lua"})
+        self.assertEqual(r.get("vendor_branded_host_hint"), "midea-files.amazonaws.com")
+        self.assertEqual(r["url_rejection"], "host_not_allowlisted")
+
+    def test_legacy_fixture_roundtrip(self):
+        key = str(audit.SUPPORTED_CLOUDS["NetHome Plus"]["app_key"])
+        digest = hashlib.md5(key.encode("ascii"), usedforsecurity=False).hexdigest()
+        cipher = AES.new(digest[:16].encode("ascii"), AES.MODE_ECB)
+        raw = cipher.encrypt(pad(SAMPLE.encode(), 16)).hex().encode()
+        self.assertEqual(audit.decode_definition(raw, legacy=True), SAMPLE)
+
     @unittest.skipUnless(os.environ.get("Q18_PUBLIC_ARCHIVE"), "public fixture not supplied")
     def test_actual_public_archive(self):
         path = Path(os.environ["Q18_PUBLIC_ARCHIVE"])
@@ -144,6 +190,60 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             r = await audit.audit_definition(self.cloud)
         self.assertEqual(r["status"], "download_host_or_url_not_verified")
         fetch.assert_not_awaited()
+
+    async def test_blocked_cbc_uses_one_legacy_lookup_with_zero_subtype(self):
+        self.cloud._api_request.side_effect = [
+            {"url": "http://cdn.smartmidea.net/cbc.lua", "fileName": None},
+            {"url": "https://cdn.smartmidea.net/legacy.lua", "fileName": "T_0000_AC_00000Q18_2023072401.lua"},
+        ]
+        key = str(audit.SUPPORTED_CLOUDS["NetHome Plus"]["app_key"])
+        digest = hashlib.md5(key.encode("ascii"), usedforsecurity=False).hexdigest()
+        cipher = AES.new(digest[:16].encode("ascii"), AES.MODE_ECB)
+        raw = cipher.encrypt(pad(SAMPLE.encode(), 16)).hex().encode()
+        with patch.object(audit, "download_definition", new=AsyncMock(return_value=raw)) as fetch:
+            r = await audit.audit_definition(self.cloud)
+        self.assertEqual(r["status"], "static_source_audited")
+        self.assertEqual(r["endpoint"], "legacy")
+        self.assertEqual(r["attempts"][0]["url_rejection"], "non_https")
+        self.assertEqual(r["literal_c1_groups"], [4, 5])
+        self.assertEqual([x.kwargs["endpoint"] for x in self.cloud._api_request.await_args_list],
+                         [audit.ENDPOINT, audit.LEGACY_ENDPOINT])
+        for call in self.cloud._api_request.await_args_list:
+            self.assertEqual(call.kwargs["data"]["modelNumber"], "0")
+            self.assertNotIn("applianceId", call.kwargs["data"])
+        fetch.assert_awaited_once()
+        self.cloud.login.assert_not_awaited()
+
+    async def test_blocked_both_references_never_download(self):
+        self.cloud._api_request.side_effect = [
+            {"url": "https://midea-files.amazonaws.com/a.lua", "fileName": "PRIVATE.lua"},
+            {"url": "https://evil.example/b.lua", "fileName": None},
+        ]
+        with patch.object(audit, "download_definition", new=AsyncMock()) as fetch:
+            r = await audit.audit_definition(self.cloud)
+        self.assertEqual(len(r["attempts"]), 2)
+        self.assertEqual([x["host_family"] for x in r["attempts"]], ["aws", "other_dns"])
+        self.assertNotIn("PRIVATE", json.dumps(r))
+        fetch.assert_not_awaited()
+        self.cloud.login.assert_not_awaited()
+
+    async def test_auth_failure_does_not_trigger_legacy(self):
+        self.cloud._api_request.side_effect = RuntimeError("PRIVATE_SESSION")
+        with self.assertRaises(RuntimeError):
+            await audit.audit_definition(self.cloud)
+        self.cloud._api_request.assert_awaited_once()
+        self.cloud.login.assert_not_awaited()
+
+    async def test_legacy_failure_keeps_first_evidence(self):
+        self.cloud._api_request.side_effect = [
+            {"url": "http://cdn.smartmidea.net/file.lua"},
+            RuntimeError("PRIVATE_SESSION"),
+        ]
+        r = await audit.audit_definition(self.cloud)
+        self.assertEqual(r["legacy_status"], "request_failed")
+        self.assertEqual(r["url_rejection"], "non_https")
+        self.assertNotIn("PRIVATE_SESSION", json.dumps(r))
+        self.assertEqual(self.cloud._api_request.await_count, 2)
 
     async def test_debug_logger_stops_before_request(self):
         with patch.object(logging.getLogger("midealocal.cloud"), "isEnabledFor", return_value=True):
