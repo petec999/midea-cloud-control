@@ -256,3 +256,52 @@ The [exact Q18 Lua, pinned revision 1c6b37c9](https://github.com/wuwentao/midea-
 The actual Q18/8 reports in [issue 976](https://github.com/wuwentao/midea_ac_lan/issues/976) show notification B5 and solicited C1; the Q18/8 [issue 894](https://github.com/wuwentao/midea_ac_lan/issues/894) demonstrates measured frequency but not unsolicited frequency. The Q18/0 comments in [HA issue 185149](https://github.com/home-assistant/core/issues/185149#issuecomment-6107752921) document working local B5 capability queries but no engineering push stream. Another independent [ziwoas AC protocol comparison](https://github.com/shostakovich/ziwoas/issues/75) likewise distinguishes B5 notifications from solicited C1 group responses. Do not equate any B5 payload with measured Hz.
 
 No standalone authorized notification subscription available through the installed HA integration was identified. No live packet capture or additional device requests were made. Preserve the current pairing and stock radio; a useful next experiment requires an authorized receiver or a newly documented exact-model notification capture, not another arbitrary command or speculative parser.
+
+
+### Subtype-specific Lua selection: a concrete lookup defect (2026-12-03)
+
+The merged [midea-lan PR #341](https://github.com/wuwentao/midea-lan/pull/341)
+preserves modelNumber separately from the eight-character SN8/appModel and
+passes it as a string to MideaAirCloud's protocol metadata lookup. This is
+relevant to NetHome Plus, not only SmartHome. The newer MideaAirCloud
+implementation attempts /v1/appliance/protocol/lua/luaGetCbc before the legacy
+luaGet endpoint. This is protocol-definition retrieval, not a device telemetry
+query or a V3 authentication fix.
+
+Two independently inspected omissions prevented our earlier tool from
+explicitly selecting subtype 0: tools/fetch-lua.py used a truth-value check
+on model_number, while the current midea-local MideaAirCloud.download_lua
+ignores its model_number argument and sends only the legacy luaGet request.
+The archived partial vendor Lua and the one public Q18 script dated
+2023072401 therefore do not establish which exact subtype-specific file the
+vendor would currently select. The cloud might still return the same file.
+No claim is made that this omission caused any historical 3176 reply.
+
+Seven public midea-lua branches were inspected (ac_c3, ac_lua, add_ac, add_lua,
+add_lua2, add_new and main). Six resolve to blob a4337bb2d92cecf525c8b9310aa51d5baea3de11
+and main to bbda09b703a9b65615666f7cadb0805d120e4e9c.
+The main history records relocation and StyLua formatting. Both versions
+contain the same named group-4 and group-5 queries; direct inspection confirms
+their command prefix and body size match. Neither contains a named
+compressor-frequency or defrost field. These are not new hardware captures.
+
+The research branch adds a pure validation helper and adapts the existing
+standalone fetch-lua.py so that the actual legacy metadata request contains
+modelNumber="0", derived from independently established Q18/0 discovery.
+It checks the selected device type, SN8 and manufacturer code, rejects
+contradictory cloud subtype or request identity, and does not change account
+or appliance authorization. The six offline tests use synthetic identities;
+the exact published test/helper blobs match the locally tested files.
+[Full regression CI](https://github.com/petec999/midea-cloud-control/actions/runs/47058135326)
+succeeded at commit 06a66e7e531b937519748e096c60de3b7ce7d474.
+
+No new vendor download was performed. The current installed HA diagnostic
+service exposes only its fixed state, group1 and q18 read modes; it has no
+Lua metadata retrieval action. The existing standalone tool still requires
+an interactive login and is not an authorized unattended execution path.
+The legacy patch does not add the modern CBC downloader. A future
+owner-authorized, existing-session metadata read could check the returned
+filename/version, then privately compare its actual query and response
+branches with the archived Lua. If the cloud returns the same definition,
+close this avenue rather than resend unsupported frames. No new credentials,
+login, device command, HA change, pairing change or new Fr/FT measurement.
