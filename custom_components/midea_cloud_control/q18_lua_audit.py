@@ -25,6 +25,7 @@ from yarl import URL
 from .q18_lua_metadata import ENDPOINT, lookup_fields, summarize_metadata
 
 MODE = "q18_lua_source_audit"
+LEGACY_ENDPOINT = "/v1/appliance/protocol/lua/luaGet"
 MAX_CIPHERTEXT = 2_000_000
 VENDOR_DOMAINS = ("appsmb.com", "smartmidea.net", "midea.com", "midea.cn")
 ARCHIVE_BLOBS = {
@@ -194,6 +195,101 @@ def vendor_url(value: Any) -> URL | None:
         return None
 
 
+def reference_shape(response: Any) -> dict[str, Any]:
+    """Describe only fixed categories; never return a full URL or filename.
+
+    Public vendor-branded CDN hostname hints are limited to simple DNS labels,
+    not opaque IDs. A hint is not an allowlist entry or ownership proof.
+    """
+    result = {
+        "filename_shape": "missing",
+        "url_scheme": "missing",
+        "host_family": "unknown",
+        "url_rejection": "missing_reference",
+    }
+    if not isinstance(response, dict):
+        return result
+    name = response.get("fileName")
+    if name is not None:
+        if not isinstance(name, str):
+            result["filename_shape"] = "nonstring"
+        elif not name:
+            result["filename_shape"] = "empty"
+        elif re.fullmatch(r"T_0000_AC_00000Q18_[0-9]{10}\.lua", name):
+            result["filename_shape"] = "q18_named_revision"
+        elif "00000Q18" in name.upper():
+            result["filename_shape"] = "q18_other_format"
+        elif name.lower().endswith(".lua"):
+            result["filename_shape"] = "other_lua_name"
+        else:
+            result["filename_shape"] = "other_format"
+    value = response.get("url")
+    if not isinstance(value, str) or not value:
+        return result
+    if len(value) > 8192 or not value.isascii() or any(
+        ord(c) <= 32 or ord(c) == 127 for c in value
+    ) or "\\" in value:
+        result["url_rejection"] = "invalid_characters_or_length"
+        return result
+    try:
+        split = urlsplit(value)
+        host = split.hostname
+        scheme = split.scheme
+        result["url_scheme"] = scheme if scheme in ("http", "https") else "relative_or_other"
+        if host:
+            for domain in VENDOR_DOMAINS:
+                if host == domain or host.endswith("." + domain):
+                    result["host_family"] = domain
+                    break
+            else:
+                for domain, family in (
+                    ("amazonaws.com", "aws"),
+                    ("amazonaws.com.cn", "aws_china"),
+                    ("cloudfront.net", "cloudfront"),
+                    ("aliyuncs.com", "aliyun"),
+                    ("myqcloud.com", "tencent"),
+                    ("midea.com.cn", "midea_cn_not_allowlisted"),
+                ):
+                    if host == domain or host.endswith("." + domain):
+                        result["host_family"] = family
+                        # Only static brand-labelled hostnames; no numeric
+                        # identifiers except ordinary AWS region suffixes.
+                        if (re.fullmatch(r"(?:[a-z][a-z-]{0,62}\.)+(?:com|net|cn)", host)
+                                and any(x in host.split(".")[0] for x in
+                                        ("midea", "appsmb", "nethome"))):
+                            result["vendor_branded_host_hint"] = host
+                        break
+                else:
+                    try:
+                        ipaddress.ip_address(host)
+                    except ValueError:
+                        result["host_family"] = "other_dns"
+                    else:
+                        result["host_family"] = "ip_literal"
+        if not host:
+            reason = "missing_host"
+        elif split.username is not None or split.password is not None:
+            reason = "userinfo_not_allowed"
+        elif split.fragment:
+            reason = "fragment_not_allowed"
+        elif scheme != "https":
+            reason = "non_https"
+        elif split.port not in (None, 443):
+            reason = "unexpected_port"
+        elif not split.path or split.path == "/":
+            reason = "missing_file_path"
+        elif result["host_family"] not in VENDOR_DOMAINS:
+            reason = "host_not_allowlisted"
+        elif vendor_url(value) is None:
+            reason = "parser_disagreement"
+        else:
+            reason = None
+        result["url_rejection"] = reason
+    except (ValueError, TypeError, UnicodeError):
+        result["url_rejection"] = "malformed_url"
+    return result
+
+
 class PublicResolver(ThreadedResolver):
     """Reject private/link-local/loopback DNS answers at actual connect time."""
     async def resolve(self, host, port=0, family=0):
@@ -236,35 +332,35 @@ async def download_definition(url: URL) -> bytes:
         await resolver.close()
 
 
-def decode_definition(raw: bytes) -> str:
-    """Vendor CBC format from midea-lan; only public app constant is used."""
+def decode_definition(raw: bytes, *, legacy: bool = False) -> str:
+    """Vendor CBC or legacy ECB format; only the public app constant is used."""
     if not raw or len(raw) > MAX_CIPHERTEXT:
         raise ValueError("invalid_ciphertext_size")
     data = raw.strip()
     if not re.fullmatch(rb"[0-9A-Fa-f]+", data) or len(data) % 32:
         raise ValueError("unexpected_ciphertext_format")
     app_key = str(SUPPORTED_CLOUDS["NetHome Plus"]["app_key"])
-    digest = hashlib.sha256(app_key.encode("ascii")).hexdigest()
-    cipher = AES.new(digest[:16].encode("ascii"), AES.MODE_CBC,
-                     iv=digest[16:32].encode("ascii"))
+    if legacy:
+        digest = hashlib.md5(app_key.encode("ascii"), usedforsecurity=False).hexdigest()
+        cipher = AES.new(digest[:16].encode("ascii"), AES.MODE_ECB)
+    else:
+        digest = hashlib.sha256(app_key.encode("ascii")).hexdigest()
+        cipher = AES.new(digest[:16].encode("ascii"), AES.MODE_CBC,
+                         iv=digest[16:32].encode("ascii"))
     return unpad(cipher.decrypt(bytes.fromhex(data.decode("ascii"))), 16).decode("utf-8")
 
 
-async def audit_definition(cloud: Any) -> dict[str, Any]:
-    """Use one new metadata+content experiment; no device query or login."""
-    if cloud is None:
-        raise ValueError("no_existing_session")
-    if any(logging.getLogger(name).isEnabledFor(logging.DEBUG)
-           for name in ("midealocal.cloud", "aiohttp.client")):
-        raise ValueError("cloud_debug_logging_enabled")
+async def _audit_endpoint(cloud: Any, endpoint: str) -> dict[str, Any]:
     data = cloud._make_general_data()
     if not isinstance(data, dict):
         raise ValueError("unsupported_cloud_client")
     response = await asyncio.wait_for(cloud._api_request(
-        endpoint=ENDPOINT, data={**data, **lookup_fields()}, raise_for_error=True
-    ), timeout=15)
+        endpoint=endpoint, data={**data, **lookup_fields()}, raise_for_error=True
+    ), timeout=12)
     result = summarize_metadata(response)
     result["mode"] = MODE
+    result["endpoint"] = "legacy" if endpoint == LEGACY_ENDPOINT else "cbc"
+    result.update(reference_shape(response))
     if not isinstance(response, dict) or not result["download_reference_present"]:
         return result
     name = response.get("fileName")
@@ -279,8 +375,34 @@ async def audit_definition(cloud: Any) -> dict[str, Any]:
         result["status"] = "definition_download_failed"
         return result
     try:
-        source = decode_definition(content)
+        source = decode_definition(content, legacy=(endpoint == LEGACY_ENDPOINT))
         result.update(inspect_source(source))
     except (ValueError, UnicodeError):
         result["status"] = "definition_decode_or_static_parse_failed"
     return result
+
+
+async def audit_definition(cloud: Any) -> dict[str, Any]:
+    """Compare the fixed metadata endpoints, with at most one legacy fallback.
+
+    Only a blocked CBC reference permits the fallback. No retry on auth or
+    transport errors; no download of an unverified CDN and no device query.
+    """
+    if cloud is None:
+        raise ValueError("no_existing_session")
+    if any(logging.getLogger(name).isEnabledFor(logging.DEBUG)
+           for name in ("midealocal.cloud", "aiohttp.client")):
+        raise ValueError("cloud_debug_logging_enabled")
+    cbc = await _audit_endpoint(cloud, ENDPOINT)
+    # A blocked reference from the authenticated metadata API is a different
+    # issue from a failed login. Try the documented legacy endpoint only for
+    # the previously observed blocked-download case.
+    if cbc["status"] != "download_host_or_url_not_verified":
+        return {**cbc, "attempts": [cbc]}
+    try:
+        legacy = await _audit_endpoint(cloud, LEGACY_ENDPOINT)
+    except Exception:
+        # Keep the first evidence; never print exception text or relogin.
+        return {**cbc, "attempts": [cbc], "legacy_status": "request_failed"}
+    selected = legacy if legacy["status"] == "static_source_audited" else cbc
+    return {**selected, "attempts": [cbc, legacy]}
