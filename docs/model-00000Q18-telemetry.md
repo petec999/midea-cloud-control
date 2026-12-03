@@ -347,3 +347,37 @@ account change, firmware change, or new measured Hz. Do not retry via an
 unrelated account or force an update of the working integration. If the
 mode is later safely available, one metadata read is sufficient to screen
 for a changed revision; verify any actual downloaded source separately.
+
+
+### First live CBC metadata result through NetHome Plus (2026-12-03)
+
+The owner installed the guarded metadata patch from the research branch.
+HA reported the integration loaded and advertised the new q18_lua_metadata
+mode. The first invocation with an explicit entry selector was rejected
+before any cloud request (entry not loaded); invoking the action without
+that selector resolved its single loaded coordinator. One metadata read
+through the existing authenticated NetHome Plus session then returned:
+
+- status: unverified_metadata
+- lookup_scope: generic_model_not_device_bound
+- model: 00000Q18; requested subtype: 0; manufacturer lookup: 0000
+- download_reference_present: true
+- protocol_revision: null; same_revision_as_archive: null
+- physical_measurements: false
+
+This is new live evidence that the vendor CBC metadata endpoint returns
+a nonempty download reference for the generic Q18/0 lookup with the
+existing NetHome session. It does NOT prove that the returned reference
+identifies the intended model-specific file, a new Lua revision, or the
+installed Airwell OEM variant. The strict expected filename/date pattern
+did not match the metadata. No file was fetched. The actual filename,
+URL and raw response are deliberately not exposed by the installed mode.
+The next discriminating step would be a bounded, privacy-preserving
+classification of the metadata and a verified vendor-host-only read of
+the referenced definition, without executing Lua, sending appliance
+frames or making a new login. Do not treat unknown metadata as new
+telemetry or rerun the same metadata-only action without a reason.
+
+A subsequent HA state read showed heat, target 26 C and error code 0.
+No device setting command, token request, pairing change, additional
+login or firmware modification was made. No actual Fr/FT measurement.
