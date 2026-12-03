@@ -57,7 +57,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((backup / "q18_lua_audit.py.absent").exists())
         self.assertEqual((self.root / "q18_lua_metadata.py").read_bytes(), metadata)
         self.assertEqual((self.root / "q18_lua_audit.py").read_bytes(),
-                         (self.source / "q18_lua_audit.py").read_bytes())
+                         installer.MODULE.encode("utf-8"))
         self.assertEqual(installer.plan(self.root), {})
 
     def test_refuses_missing_or_changed_metadata_helper(self):
