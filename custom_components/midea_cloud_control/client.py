@@ -18,6 +18,7 @@ from msmart.device.AC.command import GetGroupDataCommand, GetStateCommand, Group
 from .protocol import transparent_send
 from .q18_read import MODES, build_frame, inspect_reply
 from .q18_lua_metadata import MODE as LUA_METADATA_MODE, read_metadata
+from .q18_lua_audit import MODE as LUA_AUDIT_MODE, audit_definition
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -131,9 +132,16 @@ class MideaCloudClient:
         serializes reads with polling and actuator commands. No payload, IDs or
         account details are returned through the HA service response.
         """
-        if mode not in ("state", "group1", LUA_METADATA_MODE, *MODES):
+        if mode not in ("state", "group1", LUA_METADATA_MODE, LUA_AUDIT_MODE, *MODES):
             raise ValueError("Unsupported diagnostic mode")
         async with self._lock:
+            if mode == LUA_AUDIT_MODE:
+                if self._cloud_name != "NetHome Plus":
+                    raise CloudError("Lua source audit requires NetHome Plus")
+                try:
+                    return await audit_definition(self._cloud)
+                except Exception:
+                    raise CloudError("Lua source audit failed") from None
             if mode == LUA_METADATA_MODE:
                 if self._cloud_name != "NetHome Plus":
                     raise CloudError("Lua metadata probe requires NetHome Plus")
