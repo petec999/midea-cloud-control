@@ -24,6 +24,8 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from hashlib import md5
 
+from q18_lua_lookup import LUA_ENDPOINTS, bind_lookup, exact_lookup
+
 
 def normalized(name):
     return "".join(c for c in unicodedata.normalize("NFKD", str(name).casefold())
@@ -88,13 +90,28 @@ async def run(args):
                 print(json.dumps(report, indent=2))
                 return 2
 
+        # The selected unit's LAN discovery independently established Q18/0.
+        # Missing cloud modelNumber is not itself evidence of subtype zero.
+        try:
+            lookup = exact_lookup(dtype, serial, device.get("model_number"),
+                                  device.get("manufacturer_code"))
+        except ValueError as exc:
+            report.update(status="identity_not_verified", reason=str(exc))
+            print(json.dumps(report, indent=2))
+            return 2
+        report["lookup_subtype"] = 0
+
         original_api = cloud._api_request
         original_fetch = cloud._fetch_lua_file
 
         async def diagnostic_api(*args, **kwargs):
             endpoint = kwargs.get("endpoint", args[0] if args else "")
-            if "luaGet" not in endpoint:
+            if endpoint not in LUA_ENDPOINTS:
                 return await original_api(*args, **kwargs)
+            # The legacy MideaAirCloud downloader ignores its model_number
+            # argument. Verify target identity and bind the explicit subtype
+            # at the actual request boundary, not just at the caller.
+            kwargs["data"] = bind_lookup(endpoint, kwargs.get("data"), lookup)
             kwargs["raise_for_error"] = True
             stages["lua_api_called"] = True
             response = await original_api(*args, **kwargs)
@@ -121,8 +138,8 @@ async def run(args):
             try:
                 path = await asyncio.wait_for(cloud.download_lua(
                 tmp, dtype, serial,
-                model_number=str(device["model_number"]) if device.get("model_number") else None,
-                manufacturer_code=device.get("manufacturer_code") or "0000",
+                model_number=lookup["modelNumber"],
+                manufacturer_code=lookup["applianceMFCode"],
                 ), 90)
             except Exception as exc:
                 report.update(status="error", error_type=type(exc).__name__)
