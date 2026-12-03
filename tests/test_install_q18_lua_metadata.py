@@ -11,6 +11,11 @@ spec = importlib.util.spec_from_file_location(
 )
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+audit_spec = importlib.util.spec_from_file_location(
+    "q18_audit_installer", repo / "tools/install-q18-lua-audit.py"
+)
+audit_installer = importlib.util.module_from_spec(audit_spec)
+audit_spec.loader.exec_module(audit_installer)
 
 
 class InstallerTests(unittest.TestCase):
@@ -30,6 +35,15 @@ class InstallerTests(unittest.TestCase):
             ("services.yaml", ((installer.SERVICE_ANCHOR, installer.SERVICE_INSERT),)),
         ):
             text = (self.source / filename).read_text()
+            subsequent_edits = {
+                "client.py": audit_installer.CLIENT_EDITS,
+                "__init__.py": audit_installer.INIT_EDITS,
+                "services.yaml": ((audit_installer.SERVICE_ANCHOR, audit_installer.SERVICE_INSERT),),
+            }[filename]
+            # Reconstruct the previously released metadata patch baseline.
+            for before, after in reversed(subsequent_edits):
+                self.assertEqual(text.count(after), 1)
+                text = text.replace(after, before, 1)
             for before, after in reversed(edits):
                 self.assertEqual(text.count(after), 1)
                 text = text.replace(after, before, 1)
