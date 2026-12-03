@@ -25,6 +25,8 @@ diagnostic_read:
               value: q18_humidity
             - label: Q18 Lua metadata (generic model, CBC)
               value: q18_lua_metadata
+            - label: Q18 Lua source audit (static, vendor CDN)
+              value: q18_lua_source_audit
     entry_id:
       name: Integration entry ID
       description: Only needed when multiple Midea Cloud Control integration entries are loaded.
