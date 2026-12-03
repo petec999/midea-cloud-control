@@ -22,12 +22,13 @@ from .client import CloudError, MideaCloudClient
 from .const import CONF_APPLIANCE_ID, CONF_APPLIANCE_NAME, CONF_CLOUD, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN, PLATFORMS
 from .coordinator import MideaCloudCoordinator
 from .q18_read import MODES
+from .q18_lua_metadata import MODE as LUA_METADATA_MODE
 
 _LOGGER = logging.getLogger(__name__)
 
 DIAGNOSTIC_SERVICE = "diagnostic_read"
 _DIAGNOSTIC_SCHEMA = vol.Schema({
-    vol.Optional("mode", default="state"): vol.In(("state", "group1", *MODES)),
+    vol.Optional("mode", default="state"): vol.In(("state", "group1", LUA_METADATA_MODE, *MODES)),
     vol.Optional("entry_id"): str,
 })
 
