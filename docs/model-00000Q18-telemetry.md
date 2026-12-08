@@ -539,3 +539,27 @@ independently verified vendor-issued HTTPS metadata and an actual
 model-specific mapping; absent that, this generic cloud Lua path is
 exhausted within the current constraints. No changes were made to HA or
 the appliance, no new login or token request, and no new measured Fr/FT.
+
+
+### Historical Q18/44204 unsolicited A5 field evidence (2026-12-08)
+
+The change in research priority follows the owner's successful SmartHome setup and the other integration thread's reported working LAN V3. The native integration is using model 00000Q18 with subtype value 44204; this is not necessarily a subtype newly negotiated by the appliance query. In [midea-local v15.2.1 device.py](https://github.com/midea-lan/midea-local/blob/v15.2.1/midealocal/device.py#L251-L255) the subtype comes from configuration, while the [appliance response handler](https://github.com/midea-lan/midea-local/blob/v15.2.1/midealocal/device.py#L672-L685) separately updates the message protocol version. [Current discovery code](https://github.com/midea-lan/midea-local/blob/main/midealocal/discover.py#L198-L207) extracts a subtype from the discovery reply if present. Keep the earlier observed subtype 0 and the current reported subtype 44204 as separate metadata observations.
+
+**Newly located historical field evidence (not a new capture on the Airwell):**
+
+- [midea_ac_lan #345](https://github.com/wuwentao/midea_ac_lan/issues/345), 2024-10-06: the reporter identifies the device as 00000Q18 (44204). Its actual error log includes a full AA frame with message protocol 8, message type 0x04, body type 0xA5.
+- [midea_ac_lan #346](https://github.com/wuwentao/midea_ac_lan/issues/346), 2024-10-06: the reporter has Q13/8 and Q18/44204 units. Two A5 frames can be associated with the Q18/44204 by cross-checking the same reporter's device label and matching identifier in [issue #49](https://github.com/wuwentao/midea_ac_lan/issues/49). No unique identifier is reproduced here. Those frames use message protocol 2.
+- These are actual received type-04/A5 packets, logged as unrecognized message bodies by the historical parser, not C1 query replies or synthetic fixture data. The presence of 0x04 confirms notification message type, not that the unit sends notifications continuously or without any preceding command.
+
+Offline verification of the three public frames: each starts with AA, frame length equals the second byte plus one, and the sum of bytes after AA, including the final checksum, is zero modulo 256. The first frame has 45 bytes; the other two have 44. Taking the body after the ten-byte header and excluding the final checksum, applying the offsets and frequency-echo guard in [midea-lan PR #319](https://github.com/wuwentao/midea-lan/pull/319) gives:
+
+| Source | Message protocol | Fr/echo | Raw power field LE | Guarded power | Candidate T2 | Candidate T3 | Candidate TP |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| #345 | 8 | 0/0 | 256 | 0 W | 20.5 C | 19 C | 19 C |
+| #346, two frames | 2 | 0/0 | 483 | 0 W | 23.5 C | 20.5 C | 19 C |
+
+The new decoder was hardware-validated on Q1A/0, not these Q18/44204 units. These offline decoded values are **not independently validated physical measurements**. Zero frequency matching an echo is insufficient proof that the layout is identical; the raw nonzero power fields do not represent established input watts. The guard produces 0 W at zero frequency. No nonzero Fr, FT, measured fan RPM, defrost or trustworthy engineering temperature has been established from these historical Q18 captures. They do establish actual A5 notification support on at least two reported Q18/44204 installations and make observing A5 on the owner's existing authorized LAN technically relevant.
+
+The [new Q18 Lua](https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_00000Q18_2024013001.lua#L3162-L3210) still explicitly builds only C1 groups 4/5, and other query names fall into the B1 property path. The current [native C1 group request implementation](https://github.com/midea-lan/midea-local/blob/main/midealocal/devices/ac/message.py#L500-L535) uses a shorter body. The other integration thread already tested the vendor Lua groups 4/5 and native engineering-group variants without replies, and observed no A5 during more than nine minutes of heating. Therefore do not repeat those tests or treat the historical A5 as an Airwell measurement.
+
+Next useful evidence: existing-session logs from normal operation, especially natural state transitions, or an exact-model nonzero A5 capture from another owner with confirmed interpretation. Do not start a parallel socket, trigger appliance state changes, modify the active integration, or claim a zero-Hz sensor is valid solely because the generic decoder accepts a zero/zero echo. No new device requests, configuration changes, credentials, or deployment were performed in this review. This documentation-only commit records the public-source offline analysis; it does not add a speculative decoder.
