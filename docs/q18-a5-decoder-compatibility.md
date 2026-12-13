@@ -31,3 +31,20 @@ A separate explicitly synthetic fixture mutated the PR #319 heating fixture to b
 Do not replace the current library with a generic A5 decoder just to expose measurements. A valid checksum and zero/zero frequency match do not establish the model-specific meaning of all fields. A future Q18 analysis should retain both raw frequency bytes, record raw 8–9 separately, preserve independent C1 measurements and timestamps, and require independently corroborated semantics before reporting measured Hz/watts. A6 remains unclassified for Q18. No raw nonzero unequal-frequency Q18 A5 frame has been located here. No new Airwell measurements or new commands.
 
 Existing Capture remains the appropriate passive source while an authorized session is running. A completed capture is not continuous observation. No speculative decoder or live change in this commit.
+
+## Follow-up: real unequal A5 and candidate lifetime counter (2026-12-13)
+
+A re-scan of all unique complete type-04/A5 packets in #345 and #346 recovered 11 frames with valid AA length, outer additive checksum and body CRC-8. One actual #346 frame (AC Corridoio, 2024-10-06 17:22:49.734, protocol 2, 44 bytes) has body[1]=0 and body[3]=50. It is rejected by the upstream equality guard. A later frame from that same device has 0/0. Device identity cannot be bound to Q18/44204: the reporter lists both Q13/8 and Q18/44204, and the known Q18 from #49 is AC Tavernetta, not this device. The structural mismatch is real; whether 50 denotes a physical frequency is unverified. Do not remove the guard globally on this basis.
+
+The MP12 discussion #469 also reports a lifetime energy register at A5 body[5:7] (little endian), echoed in C1 group 5. On the four already identity-associated Q18 A5 captures, that candidate field is:
+
+| Source | Number of frames | A5 bytes 5–6 | Unsigned LE raw value | Time between samples |
+| --- | ---: | --- | ---: | --- |
+| #345, Q18/44204, protocol 8 | 2 | BE 0B | 3006 | 376.850 s |
+| #346, Q18/44204, protocol 2 | 2 | 11 01 | 273 | 18.416 s |
+
+The seven other A5 frames have zero in those bytes, including the unequal 0/50 frame. The candidate is stable within each short Q18 sample pair and differs across installations. These observations are compatible with a retained counter but equally compatible with another device-specific field. Neither its unit nor its interpretation is established: there is no corresponding Q18 C1-45 payload, meter history over a counter transition, or nonzero-frequency A5 from the user's unit. Do not label the raw numbers kWh, expose a sensor, or reuse the MP12 load scale.
+
+The [msmart-ng Group5/7 parser](https://github.com/mill1000/midea-msmart/blob/main/msmart/device/AC/command.py#L1334) reads group 5 humidity/fan/defrost and group 7 power at full payload 10–11. The installed-family [midea-local v15.5.0 parser](https://github.com/midea-lan/midea-local/blob/v15.5.0/midealocal/devices/ac/message.py#L2008) interprets group 5 humidity at sliced data byte 0 and group 7 power at sliced data byte 6, equivalent to full payload 10–11. Neither shown parser exposes the proposed group 5 counter. Offsets must not be mixed across sliced and complete bodies. A future valid Q18 capture can test the A5/C1 counter correspondence and monotonicity against the independent Zamel meter without actively polling previously rejected C1 groups.
+
+No new response to our request for the Carrier C1 raw frames in #1118 at this check. No live changes, active queries, or deployment.
