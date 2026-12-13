@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Offline Q18 A2/A5/A6 inspection. No network, HA or appliance access.
+// Offline Q18 A2/A5/A6 inspection, v0.2. No network, HA or appliance access.
 // Usage: node tools/q18-notification-audit.mjs --self-test
 //        node tools/q18-notification-audit.mjs <capture.json>
 // Reads Capture v0.2.0 samples, NOT chronological events or full counts.
@@ -50,6 +50,56 @@ function inspectFrame(hex) {
   };
 }
 
+function summarizeFrames(frames) {
+  const groups = new Map();
+  for (const frame of frames) {
+    const key = `${frame.type}/${frame.protocol}/${frame.frame_bytes}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {type:frame.type,protocol:frame.protocol,frame_bytes:frame.frame_bytes,
+        unique_frames:0,payloads:new Set(),sequences:new Set(),
+        offsets:frame.data_bytes.map(()=>new Set()),unequal_1_3:0};
+      groups.set(key,group);
+    }
+    group.unique_frames++;
+    group.payloads.add(frame.data_bytes.join(","));
+    group.sequences.add(frame.possible_sequence);
+    if (frame.equal_1_3 === false) group.unequal_1_3++;
+    frame.data_bytes.forEach((v,i)=>group.offsets[i].add(v));
+  }
+  return [...groups.values()].map(g=>({
+    type:g.type,protocol:g.protocol,frame_bytes:g.frame_bytes,
+    unique_frames:g.unique_frames,
+    distinct_data_without_candidate_sequence:g.payloads.size,
+    distinct_candidate_sequences:g.sequences.size,
+    ...(g.type==="a5"?{unequal_1_3:g.unequal_1_3}:{}),
+    nonzero_offsets:g.offsets.flatMap((s,i)=>i>0&&[...s].some(v=>v!==0)?[i]:[]),
+    variable_offsets:g.offsets.flatMap((s,i)=>s.size>1?[i]:[]),
+    variable_values:g.offsets.flatMap((s,i)=>s.size>1?[{
+      offset:i,distinct:s.size,min:Math.min(...s),max:Math.max(...s),
+      values:[...s].sort((a,b)=>a-b).slice(0,16),values_truncated:s.size>16
+    }]:[])
+  })).sort((a,b)=>a.type.localeCompare(b.type)||a.protocol-b.protocol||a.frame_bytes-b.frame_bytes);
+}
+
+function reportCoverage(capture) {
+  const keys=new Set();
+  for(const key of Object.keys(capture.samples)) if(/^04:a[256]$/i.test(key))keys.add(key.toLowerCase());
+  const counts=capture.counts;
+  if(counts&&typeof counts==="object"&&!Array.isArray(counts))
+    for(const key of Object.keys(counts))if(/^04:a[256]$/i.test(key))keys.add(key.toLowerCase());
+  return [...keys].sort().map(key=>{
+    const groups=Object.entries(capture.samples).filter(([k])=>k.toLowerCase()===key);
+    const stored=groups.reduce((n,[,v])=>n+v.length,0);
+    const counters=counts&&typeof counts==="object"&&!Array.isArray(counts)
+      ?Object.entries(counts).filter(([k])=>k.toLowerCase()===key):[];
+    const reported=counters.length===1&&Number.isSafeInteger(counters[0][1])&&counters[0][1]>=0
+      ?counters[0][1]:null;
+    return {key,stored_samples:stored,reported_count:reported,
+      coverage:reported===null?"unknown":reported<stored?"inconsistent":reported>stored?"samples_only":"counts_equal"};
+  });
+}
+
 function inspectCapture(capture) {
   if (!capture || typeof capture !== "object" || !capture.samples || typeof capture.samples !== "object" || Array.isArray(capture.samples))
     throw new Error("expected capture JSON with samples object");
@@ -76,7 +126,31 @@ function inspectCapture(capture) {
       frames.push(frame);
     }
   }
-  return {unique_valid:frames.length, selected_samples:selected, ignored_groups:ignored, rejected, frames};
+  return {unique_valid:frames.length, selected_samples:selected, ignored_groups:ignored, rejected,
+    coverage:reportCoverage(capture), groups:summarizeFrames(frames), frames,
+    note:"Unique stored samples, not a time series. Candidate sequence is not a verified timestamp or pairing key."};
+}
+
+function summarySelfTest() {
+  let checks=0; const check=(c,m)=>{if(!c)throw Error(m);checks++};
+  const make=(type,protocol,len,seq,data)=>({type,protocol,frame_bytes:len,possible_sequence:seq,data_bytes:data,...(type==="a5"?{equal_1_3:data[1]===data[3]}:{})});
+  let fs=[make("a5",2,44,1,[165,0,0,0,0,0,0,0,0,1]),make("a5",2,44,2,[165,0,0,0,0,0,0,0,0,1]),make("a5",2,44,3,[165,0,0,50,0,0,0,0,0,1]),make("a5",8,45,1,[165,0,0,0,0,1,0,0,0,1,0]),make("a6",2,44,1,[166,0,0,0,0,0,0,0,0,1]),make("a5",2,45,2,[165,0,0,0,0,0,0,0,0,1,0])];
+  const s=summarizeFrames(fs),a=s.find(x=>x.type==="a5"&&x.protocol===2&&x.frame_bytes===44);
+  check(s.length===4,"groups isolate protocol, size and type");
+  check(a.unique_frames===3&&a.distinct_data_without_candidate_sequence===2&&a.distinct_candidate_sequences===3,"sequence separated");
+  check(a.variable_offsets.join(",")==="3"&&a.nonzero_offsets.join(",")==="3,9","raw positions");
+  check(a.unequal_1_3===1&&a.variable_values[0].values.join(",")==="0,50","unequal preserved");
+  check(summarizeFrames([]).length===0,"empty group");
+  check(summarizeFrames(Array.from({length:20},(_,i)=>make("a6",2,44,i,[166,i])))[0].variable_values[0].values_truncated,"value cap");
+  const cv=reportCoverage({samples:{"04:A5":["x"],"04:a5":["y"],"04:a6":[],"03:c0":["redacted"]},counts:{"04:a5":9,"04:a6":1,"04:a2":4}});
+  check(cv[1].stored_samples===2&&cv[1].reported_count===9&&cv[1].coverage==="samples_only","case-normalized coverage");
+  check(cv[0].stored_samples===0&&cv[0].coverage==="samples_only","count-only group");
+  check(cv[2].coverage==="samples_only","empty stored samples");
+  check(reportCoverage({samples:{"04:a2":["x"]}})[0].coverage==="unknown","absent counts");
+  check(reportCoverage({samples:{"04:a2":["x"]},counts:{"04:a2":0}})[0].coverage==="inconsistent","inconsistent count");
+  check(reportCoverage({samples:{"04:a2":["x"]},counts:{"04:a2":1}})[0].coverage==="counts_equal","equal counts not time series");
+  check(reportCoverage({samples:{"04:a2":["x"]},counts:{"04:A2":1,"04:a2":2}})[0].coverage==="unknown","duplicate case count");
+  return checks;
 }
 
 function selfTest() {
@@ -110,7 +184,9 @@ function selfTest() {
   check(report.rejected.group_mismatch===1&&report.rejected.invalid_hex===1&&report.ignored_groups===1,"group mismatch and ignore");
   let threw=false;try{inspectCapture({samples:{"04:a5":"bad"}})}catch{threw=true}
   check(threw,"malformed capture");
-  return checks;
+  check(report.groups.length===1&&report.groups[0].unequal_1_3===1,"integrated group report");
+  check(report.coverage.length===2&&report.coverage.every(x=>x.coverage==="unknown"),"integrated coverage");
+  return checks+summarySelfTest();
 }
 try {
   const arg=process.argv[2];
